@@ -27,6 +27,8 @@ BuildMe is a tripwire and a human checkpoint, not a sandbox.
 - **Hostile local processes** running as your user.
 - **Hash privacy.** Token hashes use a salt stored on the same disk, so they are pseudonymous, not private.
 
+- **Runtime-computed paths and hard links.** Commands that build a path at run time (`find ... -exec`, `Join-Path`), names assembled from variables, and hard links are not seen by the guard.
+
 ## Optional hardening
 
 On macOS and Linux, enable the Claude Code sandbox with `denyWrite` for `~/.claude-reuse` and your asset folders. This closes script indirection. Sandbox availability on native Windows has not been verified.

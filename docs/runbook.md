@@ -38,6 +38,12 @@ reusectl verify-audit
 
 The log is hash-chained for change detection. It is not tamper-proof against a process running as you.
 
+## Known limits
+
+- **Linked asset folders are refused.** If `~/.claude/skills`, `~/.claude/agents`, `~/.claude/rules` or a workspace `.claude/...` folder is a symlink or junction (for example from a dotfile manager), promotion and proposals are refused, because a link could redirect an install anywhere. Link individual skill folders inside a real `skills` folder instead.
+- **Developing BuildMe with Claude Code:** the guard denies shell commands that mention `reusectl` or the state folder, including `grep`, `pytest` runs and commit messages. Run those in your own terminal, or install BuildMe only on machines where you do not develop it.
+- Candidates that are rejected stay under `~/.claude-reuse/candidates/<id>` with status `rejected`.
+
 ## Allowed targets
 
 Global: `~/.claude/{skills,agents,rules}`. Workspace: `.claude/{skills,agents,rules}` and `scripts/reuse`.
