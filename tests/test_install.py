@@ -1,7 +1,6 @@
 """Installer tests: always a temp --home and a tiny fake launcher/package source tree."""
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 import subprocess
@@ -321,13 +320,6 @@ def test_backup_written_before_modifying_settings(env):
     assert bak.read_bytes() == b'{"k": 1}'
 
 
-def test_uses_temp_home_only(env):
-    user, _ = env
-    run(env)
-    assert user.resolve() in (user / ".claude" / "settings.json").resolve().parents
-    assert hashlib.sha256(b"x").hexdigest()  # sanity; no real-home access above
-
-
 def test_hooks_include_post_model_switch(env):
     user, _ = env
     run(env)
@@ -343,3 +335,112 @@ def test_cli_subprocess_dry_run(env):
     )
     assert proc.returncode == 0 and "would" in proc.stdout
     assert not (user / ".claude-reuse").exists()
+
+
+def test_user_edit_between_installs_survives_uninstall(env):
+    user, _ = env
+    cdir = user / ".claude"
+    cdir.mkdir()
+    (cdir / "settings.json").write_bytes(b'{"a":  1}')
+    (cdir / "CLAUDE.md").write_bytes(b"# mine\n")
+    run(env)
+    s = settings(user)
+    s["theme"] = "dark"
+    (cdir / "settings.json").write_bytes(json.dumps(s).encode("utf-8"))
+    md = (cdir / "CLAUDE.md").read_bytes().decode("utf-8")
+    (cdir / "CLAUDE.md").write_bytes(("# top\n" + md + "# bottom\n").encode("utf-8"))
+    run(env)
+    assert run(env, "--uninstall") == 0
+    assert settings(user) == {"a": 1, "theme": "dark"}
+    assert (cdir / "CLAUDE.md").read_bytes() == b"# top\n# mine\n# bottom\n"
+
+
+def test_crash_mid_install_then_uninstall_keeps_user_deny_and_md(env, monkeypatch):
+    user, _ = env
+    cdir = user / ".claude"
+    cdir.mkdir()
+    orig = json.dumps({"permissions": {"deny": ["Agent(reuse-reviewer)", "Read(x)"]}}).encode()
+    (cdir / "settings.json").write_bytes(orig)
+    (cdir / "CLAUDE.md").write_bytes(b"# mine")
+    real = install._write
+
+    def boom(p, data):
+        if p == cdir / "settings.json":
+            raise OSError("crash")
+        return real(p, data)
+
+    monkeypatch.setattr(install, "_write", boom)
+    with pytest.raises(OSError):
+        run(env)
+    monkeypatch.setattr(install, "_write", real)
+    assert run(env, "--uninstall") == 0
+    assert (cdir / "settings.json").read_bytes() == orig
+    assert (cdir / "CLAUDE.md").read_bytes() == b"# mine"
+
+
+def test_uninstall_without_manifest_is_surgical_and_keeps_user_deny(env):
+    user, _ = env
+    cdir = user / ".claude"
+    cdir.mkdir()
+    (cdir / "settings.json").write_text(
+        json.dumps({"permissions": {"deny": ["Agent(reuse-reviewer)"]}}), encoding="utf-8"
+    )
+    run(env)
+    shutil.rmtree(user / ".claude-reuse" / "install")
+    assert run(env, "--uninstall") == 0
+    assert settings(user) == {"permissions": {"deny": ["Agent(reuse-reviewer)"]}}
+
+
+def test_concurrent_settings_edit_refused(env, monkeypatch):
+    user, _ = env
+    cdir = user / ".claude"
+    cdir.mkdir()
+    p = cdir / "settings.json"
+    p.write_bytes(b'{"a": 1}')
+    real = install._backup
+
+    def edit_then_backup(ctx, path):
+        if path == p:
+            p.write_bytes(b'{"a": 2}')
+        return real(ctx, path)
+
+    monkeypatch.setattr(install, "_backup", edit_then_backup)
+    assert run(env) == 2
+    assert p.read_bytes() == b'{"a": 2}'
+
+
+def test_quoted_cmd_matches_paths_helper(env, tmp_path, monkeypatch):
+    from reusectl_core import paths
+
+    _, src = env
+    monkeypatch.setenv("REUSE_HOME", str(tmp_path / "re use"))
+    ctx = install.make_ctx(None, str(src))
+    assert install._quoted_cmd(ctx) == paths.reusectl_cmd()
+
+
+def test_bad_path_char_refused_cleanly(tmp_path, env, capsys):
+    _, src = env
+    bad = tmp_path / "a$b"
+    bad.mkdir()
+    assert install.main(["--home", str(bad), "--src", str(src)]) == 2
+    assert "unsupported character" in capsys.readouterr().err
+    assert list(bad.iterdir()) == []
+
+
+def test_uninstall_keeps_foreign_files_in_skill_dir(env):
+    user, _ = env
+    run(env)
+    extra = user / ".claude" / "skills" / "reuse-candidate" / "notes.txt"
+    extra.write_text("keep", encoding="utf-8")
+    run(env, "--uninstall")
+    assert extra.read_text(encoding="utf-8") == "keep"
+    assert not (extra.parent / "SKILL.md").exists()
+
+
+def test_never_touches_real_home(env, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("real Path.home() used")
+
+    monkeypatch.setattr(install.Path, "home", staticmethod(boom))
+    assert run(env) == 0
+    assert run(env, "--uninstall") == 0

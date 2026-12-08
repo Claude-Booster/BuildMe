@@ -3,6 +3,10 @@
 
 Usage: install.py [--dry-run] [--uninstall] [--home PATH] [--src PATH]
 
+Package-swap window: the launcher is written first, then reusectl_core is swapped in; a
+concurrent hook run in between may see the new launcher with the old package (hooks fail
+open), and a crash there is repaired by simply re-running the installer.
+
 Stdlib only. Idempotent; backs up before writing; refuses (writes nothing) on an
 unparsable settings.json, a foreign same-named skill/agent or malformed CLAUDE.md markers.
 """
@@ -301,6 +305,23 @@ def _split_marked(text: str) -> tuple[int, int] | None:
     )
 
 
+def _md_has_block(ctx: Ctx) -> bool:
+    return BEGIN in _decode(_read(ctx.claude_md), "CLAUDE.md")
+
+
+def _has_ours(obj: dict, ctx: Ctx) -> bool:
+    hooks = obj.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    return any(
+        _is_ours(h, ctx)
+        for groups in hooks.values()
+        if isinstance(groups, list)
+        for g in groups
+        for h in (_group_hooks(g) or [])
+    )
+
+
 def _plan_claude_md(ctx: Ctx, cmd: str, manifest: dict) -> tuple[str, str, bool]:
     """Return (new text, prefix we added, existed)."""
     raw = _read(ctx.claude_md)
@@ -378,6 +399,7 @@ def install(ctx: Ctx, dry: bool) -> list[str]:
         if _read(p) != data:
             actions.append(f"write {p}")
     md_bytes = md_text.encode("utf-8")
+    md_raw = _read(ctx.claude_md)
     if _read(ctx.claude_md) != md_bytes:
         actions.append(f"update {ctx.claude_md}")
     if settings_raw != new_settings_b:
@@ -387,17 +409,30 @@ def install(ctx: Ctx, dry: bool) -> list[str]:
 
     # ---- apply
     ctx.meta.mkdir(parents=True, exist_ok=True)
-    first = not manifest
-    if first:
-        if settings_raw is not None:
-            (ctx.meta / "settings.orig").write_bytes(settings_raw)
+    orig_sha = _sha(settings_raw) if settings_raw is not None else None
+    if not manifest:
+        ours_present = _md_has_block(ctx) or _has_ours(settings_obj, ctx)
         manifest = {
             "settings_existed": settings_raw is not None,
-            "settings_orig_sha": _sha(settings_raw) if settings_raw is not None else None,
-            "deny_added": deny_added,
+            "settings_orig_sha": orig_sha,
+            "deny_added": deny_added and not ours_present,
             "claude_md_existed": md_existed,
-            "claude_md_prefix": md_prefix,
+            "claude_md_prefix": "" if ours_present else md_prefix,
+            "restorable": not ours_present,
         }
+        if manifest["restorable"] and settings_raw is not None:
+            (ctx.meta / "settings.orig").write_bytes(settings_raw)
+    elif manifest.get("restorable", True):
+        known = {manifest.get("settings_written_sha"), manifest.get("settings_orig_sha")}
+        if orig_sha not in known and not (
+            settings_raw is None and manifest.get("settings_existed") is False
+        ):
+            # user changed settings.json since we last wrote it: byte-restore is unsafe
+            manifest["restorable"] = False
+            (ctx.meta / "settings.orig").unlink(missing_ok=True)
+    # persist intent BEFORE changing anything so a crash leaves a usable manifest
+    manifest.pop("settings_written_sha", None)
+    _write(ctx.meta / "manifest.json", _dump(manifest))
     if _read(ctx.launcher) != launcher_src:
         _write(ctx.launcher, launcher_src)
     if any(a.startswith("swap package") for a in actions):
@@ -407,9 +442,13 @@ def install(ctx: Ctx, dry: bool) -> list[str]:
             _write(p, data)
     if _read(ctx.claude_md) != md_bytes:
         _backup(ctx, ctx.claude_md)
+        if _read(ctx.claude_md) != md_raw:
+            raise Refusal("CLAUDE.md changed during install; refusing to overwrite")
         _write(ctx.claude_md, md_bytes)
     if settings_raw != new_settings_b:
         _backup(ctx, ctx.settings)
+        if _read(ctx.settings) != settings_raw:
+            raise Refusal("settings.json changed during install; refusing to overwrite")
         _write(ctx.settings, new_settings_b)
     manifest["settings_written_sha"] = _sha(new_settings_b)
     _write(ctx.meta / "manifest.json", _dump(manifest))
@@ -427,9 +466,13 @@ def uninstall(ctx: Ctx, dry: bool) -> list[str]:
     if raw is not None:
         obj, _ = _parse_settings(ctx)
         orig = _read(ctx.meta / "settings.orig")
-        if manifest and _sha(raw) == manifest.get("settings_written_sha") and (
-            orig is not None or not manifest.get("settings_existed", True)
+        if manifest and manifest.get("restorable", True) and (
+            _sha(raw) == manifest.get("settings_orig_sha")
         ):
+            new_settings_b = raw  # never modified by us (crashed before the write)
+        elif manifest and manifest.get("restorable", True) and (
+            _sha(raw) == manifest.get("settings_written_sha")
+        ) and (orig is not None or not manifest.get("settings_existed", True)):
             if orig is None:
                 delete_settings = True
             new_settings_b = orig
@@ -437,7 +480,7 @@ def uninstall(ctx: Ctx, dry: bool) -> list[str]:
             _validate_shapes(obj)
             _strip_ours(obj, ctx)
             perms = obj.get("permissions")
-            if isinstance(perms, dict) and manifest.get("deny_added", True):
+            if isinstance(perms, dict) and manifest.get("deny_added", False):
                 deny = perms.get("deny")
                 if isinstance(deny, list) and DENY in deny:
                     deny[:] = [d for d in deny if d != DENY]
@@ -465,10 +508,10 @@ def uninstall(ctx: Ctx, dry: bool) -> list[str]:
             cmd_actions.append(f"restore {ctx.claude_md}")
     # assets (only if managed)
     to_remove: list[Path] = []
-    for dest, target in ((ctx.skill_file, ctx.skill_file.parent), (ctx.agent_file, ctx.agent_file)):
+    for dest in (ctx.skill_file, ctx.agent_file):
         cur = _read(dest) if dest.is_file() else None
         if cur is not None and MANAGED in cur.decode("utf-8", "replace"):
-            to_remove.append(target)
+            to_remove.append(dest)
     cmd_actions += [f"remove {p}" for p in to_remove]
     if ctx.bin.exists():
         cmd_actions.append(f"remove {ctx.bin}")
@@ -490,10 +533,12 @@ def uninstall(ctx: Ctx, dry: bool) -> list[str]:
         else:
             _write(ctx.claude_md, new_md.encode("utf-8"))
     for p in to_remove:
-        if p.is_dir():
-            shutil.rmtree(p, ignore_errors=True)
-        else:
-            p.unlink(missing_ok=True)
+        p.unlink(missing_ok=True)
+        if p == ctx.skill_file:
+            try:
+                p.parent.rmdir()  # only if empty; foreign files stay
+            except OSError:
+                pass
     shutil.rmtree(ctx.bin, ignore_errors=True)
     shutil.rmtree(ctx.meta, ignore_errors=True)
     return cmd_actions
