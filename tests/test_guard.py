@@ -659,9 +659,9 @@ C1_ASK = [
 
 @pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
 @pytest.mark.parametrize("cmd", C1_DENY)
-def test_c1_escape_glob_deny(rhome, gclaude, ctx, tool, cmd):
-    cmd = cmd.format(home=str(rhome).replace("\\", "/"))
-    assert shdec(cmd, ctx, tool)[0] == "deny", cmd
+def test_c1_escape_glob_deny(creuse, tool, cmd):
+    cmd = cmd.format(home=str(paths.home()).replace("\\", "/"))
+    assert shdec(cmd, _cctx(creuse), tool)[0] == "deny", cmd
 
 
 @pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
@@ -780,3 +780,104 @@ def test_i2_hooks_guard_normal_path_passes_stdin(rhome, monkeypatch, capsys):
     code, cap = _hooks_guard(monkeypatch, capsys, raw)
     assert code is None
     assert json.loads(cap.out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+# ---------------- re-gate: budget, braces, hidden entries, cd, over-denial ----------------
+
+@pytest.fixture
+def creuse(tmp_path, monkeypatch):
+    """Real-looking layout: REUSE_HOME is ~/.claude-reuse (name matters for wildcards)."""
+    user = tmp_path / "u"
+    user.mkdir()
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.setenv("USERPROFILE", str(user))
+    h = user / ".claude-reuse"
+    (h / "state").mkdir(parents=True)
+    (h / "state" / "candidates.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("REUSE_HOME", str(h))
+    (user / ".claude" / "skills").mkdir(parents=True)
+    return user
+
+
+def _cctx(user):
+    return {**CTX, "cwd": str(user)}
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize("cmd", [
+    "cat ~/.cl{a,b}ude-reuse/state/x",
+    "cat ~/.cl{au,x}de-r{e,x}use/state/x",
+    "cat ~/.{claude,other}-reuse/state/x",
+    "cat ~/*/state/candidates.json",
+    "cat ~/.*/state/candidates.json",
+    "cat ~/.c*/state/candidates.json",
+    "cat ~/?claude-reuse/state/x".replace("?claude", ".claud?"),
+    "cd ~ && cat .c*/state/candidates.json",
+    "cd ~; cat .c?aude-reuse/state/candidates.json",
+    "pushd ~ && cat .c*/state/candidates.json",
+    "Set-Location ~; cat .c*\\state\\candidates.json",
+    "sl ~; cat .c*\\state\\candidates.json",
+    'cd "~" && cat ".c*/state/candidates.json"',
+    "cat .c*/state/candidates.json",  # payload cwd is the home dir
+])
+def test_regate_wildcards_braces_hidden_cd(creuse, tool, cmd):
+    assert shdec(cmd, _cctx(creuse), tool)[0] == "deny", cmd
+
+
+def test_regate_cd_elsewhere_relative_glob_ok(creuse, tmp_path):
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    ctx = {**CTX, "cwd": str(other)}
+    assert shdec("cat .c*/state/x", ctx) == (None, "")
+    assert shdec("ls ~/{a,b}", ctx) == (None, "")
+    assert shdec("ls ~/*", ctx) == (None, "")  # listing the home dir itself is not state access
+
+
+def test_regate_glob_to_asset_dir_ask_with_cd(creuse):
+    assert shdec("cd ~ && cp x .claud?/skills/x", _cctx(creuse))[0] == "ask"
+    assert shdec("cp x ~/.cl{a,b}ude/skills/x", _cctx(creuse))[0] == "ask"
+
+
+@pytest.mark.parametrize("cmd", [
+    "npm install claude-relay", "pip install claude-reader claude-review",
+    "git commit -m 'bump claude-reviewer'",
+])
+def test_regate_claude_re_prefix_not_overdenied(rhome, ctx, cmd):
+    assert shdec(cmd, ctx) == (None, "")
+
+
+def test_regate_claude_reuse_text_denied(rhome, ctx):
+    assert shdec("pip install claude-reuse", ctx)[0] == "deny"
+    assert shdec("git commit -m 'about reusectl'", ctx)[0] == "deny"
+
+
+def test_regate_pathological_glob_denied_or_fast(creuse):
+    import time as _t
+
+    root = os.path.abspath(os.sep).replace("\\", "/")
+    toks = " ".join([f"{root}*/*/*/*"] * 12)
+    t0 = _t.monotonic()
+    d = shdec(f"ls {toks}", _cctx(creuse))[0]
+    assert _t.monotonic() - t0 < 2.0
+    assert d in (None, "deny")
+
+
+def test_regate_budget_exhaustion_denies(creuse, monkeypatch):
+    d = creuse / "wide"
+    d.mkdir()
+    for i in range(20):
+        (d / f"f{i}").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(guard, "BUDGET_ENTRIES", 1)
+    # wildcard directory that leads towards governance paths: scanning exceeds budget
+    assert shdec(f"cat {creuse.as_posix()}/*", _cctx(creuse))[0] == "deny"
+    monkeypatch.setattr(guard, "BUDGET_ENTRIES", 2000)
+    monkeypatch.setattr(guard, "BUDGET_SECONDS", -1.0)
+    assert shdec(f"cat {creuse.as_posix()}/*/x", _cctx(creuse))[0] == "deny"
+
+
+def test_regate_padding_cannot_hide_state_write(creuse):
+    pad = " ".join(["/*/*/*/*"] * 40)
+    cmd = f"ls {pad} ; echo x > ~/.claude-reuse/state/x"
+    assert shdec(cmd, _cctx(creuse))[0] == "deny"
+    cmd2 = f"ls {pad} ; echo x > ~/.cl{{a,b}}ude-reuse/state/x"
+    assert shdec(cmd2, _cctx(creuse))[0] == "deny"

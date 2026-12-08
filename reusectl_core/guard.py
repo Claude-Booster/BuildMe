@@ -6,13 +6,13 @@ model (design section 3), not a sandbox against a hostile local process.
 from __future__ import annotations
 
 import fnmatch
-import glob
 import hashlib
 import json
 import os
 import re
 import socket
 import sys
+import time
 from pathlib import Path
 
 from . import attest, paths, sessions
@@ -25,14 +25,20 @@ ASK_SUBDIRS = ("skills", "agents", "rules", "commands")
 ASK_NAMES = {"claude.md", "claude.local.md", "settings.json", "settings.local.json"}
 # Argument characters that could chain, substitute, redirect or break lines are excluded.
 _ARG = r"[^;&|`$<>()\x00-\x1f\x7f\x85  ]*"
-_MENTION_RE = re.compile(r"reusect|claude-re|reuse_home")
+_MENTION_RE = re.compile(r"reusect|claude-reuse|reuse_home")
 _ASK_RE = re.compile(
     r"claude\.(local\.)?md|settings(\.local)?\.json"
     r"|(?<![\w-])\.claude(?![\w-])"
 )
 _CLAUDE_RE = re.compile(r"(?<![\w-])claude(?:\.exe|\.cmd)?(?![\w-])")
-_TOKEN_RE = re.compile(r"[^\s\"'`;&|<>()=,]+")
+_TOKEN_RE = re.compile(r"[^\s\"'`;&|<>()=]+")
 MAX_TOKENS = 200
+BUDGET_SECONDS = 0.5
+BUDGET_ENTRIES = 2000
+MAX_BRACE = 64
+_CD_RE = re.compile(
+    r"(?:^|[;&|(\s])(?:cd|chdir|pushd|set-location|sl)"
+    r"(?:\s+-(?:path|literalpath|lp))?\s+(\"[^\"]+\"|'[^']+'|[^\s;&|)]+)", re.I)
 GLOB_CHARS = "*?["
 _LOOPBACK = {"localhost", "127.0.0.1", "::1", "[::1]", ".", "?"}
 
@@ -216,58 +222,145 @@ def _file_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
     return None, ""
 
 
-def _glob_decision(tok: str, cwd: str) -> str | None:
-    """Expand a wildcard token component-by-component; 'deny'/'ask' if it can reach governance."""
+class _Budget(Exception):
+    """Glob expansion exceeded its time/entry budget: caller must deny."""
+
+
+class _Meter:
+    def __init__(self) -> None:
+        self.deadline = time.monotonic() + BUDGET_SECONDS
+        self.n = 0
+
+    def tick(self) -> None:
+        self.n += 1
+        if self.n > BUDGET_ENTRIES or time.monotonic() > self.deadline:
+            raise _Budget
+
+
+def _has_glob(t: str) -> bool:
+    return any(c in t for c in GLOB_CHARS)
+
+
+def _braces(tok: str) -> list[str]:
+    """Exact comma-brace expansion (bounded); other braces become '*' (superset)."""
+    m = re.search(r"\{([^{}]*)\}", tok)
+    if not m:
+        return [tok]
+    inner = m.group(1)
+    alts = inner.split(",") if "," in inner else ["*"]
+    out: list[str] = []
+    for alt in alts:
+        out += _braces(tok[:m.start()] + alt + tok[m.end():])
+        if len(out) > MAX_BRACE:
+            return [re.sub(r"\{[^{}]*\}", "*", tok)]
+    return out
+
+
+def _name_match(name: str, pat: str) -> bool:
+    if os.name == "nt":
+        name, pat = name.lower(), pat.lower()
+    return fnmatch.fnmatchcase(name, pat)
+
+
+def _relevant(real: Path, roots: list[Path]) -> bool:
+    return any(_under(real, r) or _under(r, real) for r in roots)
+
+
+def _glob_decision(tok: str, base: str, meter: _Meter) -> str | None:
+    """Walk a wildcard path component by component (dot entries included, as PowerShell
+    does); 'deny' if it can reach REUSE_HOME, 'ask' if it can reach an asset dir.
+    Only directories that lead towards governance paths are descended."""
     home = _real(str(paths.home()))
-    asks = _ask_roots(cwd)
-    try:
-        parts = Path(_abs(os.path.expandvars(tok), cwd)).parts
-    except (OSError, ValueError, _DevicePath):
+    asks = _ask_roots(base)
+    roots = [home, *asks]
+    parts = Path(_abs(tok, base)).parts
+    if len(parts) > 40:
         return "deny"
-    result = None
-    for k in range(1, min(len(parts), 16) + 1):
-        prefix = os.path.join(*parts[:k])
-        if any(c in prefix for c in GLOB_CHARS):
-            try:
-                ms = glob.glob(prefix)[:50]
-            except (OSError, ValueError):
-                continue
-        else:
-            ms = [prefix]
-        for m in ms:
-            cand = Path(os.path.normcase(str(_real(m).joinpath(*parts[k:]))))
-            if _under(cand, home):
-                return "deny"
-            if any(_under(cand, r) for r in asks):
-                result = "ask"
-    return result
+    found: list[str | None] = [None]
+
+    def check(cur: str, i: int, lead: bool) -> bool:
+        cand = Path(os.path.normcase(str(_real(cur).joinpath(*parts[i:]))))
+        if _under(cand, home) and not (cand == home and lead):
+            return True
+        if any(_under(cand, r) for r in asks):
+            found[0] = "ask"
+        return False
+
+    def walk(cur: str, i: int, lead: bool) -> bool:
+        if check(cur, i, lead):
+            return True
+        if i >= len(parts):
+            return False
+        comp = parts[i]
+        if not _has_glob(comp):
+            return walk(os.path.join(cur, comp), i + 1, False)
+        try:
+            with os.scandir(cur) as it:
+                names = []
+                for e in it:
+                    meter.tick()
+                    if _name_match(e.name, comp):
+                        names.append(e.name)
+        except OSError:
+            return False
+        start_wild = comp[0] in GLOB_CHARS
+        for n in names:
+            child = os.path.join(cur, n)
+            if _relevant(_real(child), roots) and walk(child, i + 1, start_wild):
+                return True
+        return False
+
+    return "deny" if walk(parts[0], 1, False) else found[0]
+
+
+def _bases(command: str, cwd: str) -> list[str]:
+    """Payload cwd plus the target of every cd/pushd/Set-Location in the command."""
+    base = cwd or os.getcwd()
+    out = [base]
+    for m in _CD_RE.findall(command)[:8]:
+        t = m.strip("\"'")
+        if not t or t.startswith("-") or _has_glob(t) or "{" in t:
+            continue
+        out.append(_abs(os.path.expandvars(t), base))
+    return list(dict.fromkeys(out))
 
 
 def _path_scan(command: str, cwd: str) -> str | None:
-    """'deny' if a token reaches REUSE_HOME (or is unanalysable), 'ask' for glob->asset dirs."""
+    """'deny' if a token reaches REUSE_HOME (or cannot be analysed in budget), 'ask' if a
+    wildcard reaches an asset dir, else None."""
     root = _real(str(paths.home()))
+    meter = _Meter()
     seen = 0
     verdict = None
-    for tok in _TOKEN_RE.findall(command):
-        has_glob = any(c in tok for c in GLOB_CHARS)
-        if not (has_glob or any(c in tok for c in "/\\~") or ".." in tok):
-            continue
-        seen += 1
-        if seen > MAX_TOKENS:
-            return "deny"
-        try:
-            for cand in dict.fromkeys((tok, os.path.expandvars(tok))):
-                if _hits(cand, cwd, root):
-                    return "deny"
-        except _DevicePath:
-            return "deny"
-        except (OSError, ValueError):
-            continue
-        if has_glob:
-            g = _glob_decision(tok, cwd)
-            if g == "deny":
+    try:
+        bases = _bases(command, cwd)
+        for tok in _TOKEN_RE.findall(command):
+            if not (any(c in tok for c in "*?[{/\\~") or ".." in tok):
+                continue
+            seen += 1
+            if seen > MAX_TOKENS:
                 return "deny"
-            verdict = verdict or g
+            _abs(os.path.expandvars(tok), bases[0])  # raises _DevicePath for device aliases
+            for alt in dict.fromkeys(_braces(os.path.expandvars(tok))):
+                for base in bases:
+                    if _has_glob(alt):
+                        g = _glob_decision(alt, base, meter)
+                        if g == "deny":
+                            return "deny"
+                        verdict = verdict or g
+                    else:
+                        try:
+                            if _hits(alt, base, root):
+                                return "deny"
+                            if any(_hits(alt, base, r) for r in _ask_roots(base)):
+                                verdict = verdict or "ask"
+                        except (OSError, ValueError) as exc:
+                            if isinstance(exc, _DevicePath):
+                                return "deny"
+    except (_Budget, _DevicePath, RecursionError):
+        return "deny"
+    except (OSError, ValueError):
+        return "deny"
     return verdict
 
 
@@ -295,14 +388,16 @@ def _shell_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
     forms = _forms(cmd)
     if any(_CLAUDE_RE.search(f) and "reuse-rev" in f for f in forms):
         return "deny", "launching the reuse-reviewer via a shell is not allowed"
-    scan = _path_scan(cmd, cwd)
-    if (any(_MENTION_RE.search(f) for f in forms) or _mentions_home_text(forms)
-            or scan == "deny"):
+    # Cheap text check first: never reaches the (budgeted) filesystem scan when it hits.
+    if any(_MENTION_RE.search(f) for f in forms) or _mentions_home_text(forms):
         rx = _allow_re(tool)
         m = rx.fullmatch(cmd) if rx else None
         if m is None:
             return "deny", "command touches reusectl or its state outside the allowlist"
         return _allowed_reusectl(m.group("sub"), cmd, ctx)
+    scan = _path_scan(cmd, cwd)
+    if scan == "deny":
+        return "deny", "command reaches reuse state (or could not be analysed in budget)"
     if scan == "ask" or any(_ASK_RE.search(f) for f in forms):
         return "ask", "command mentions an active asset or settings path"
     return None, ""
