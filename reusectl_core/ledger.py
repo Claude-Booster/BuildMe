@@ -190,16 +190,3 @@ def set_cluster_state(cid: str, state: str, cooldown: bool = False) -> None:
 def workspaces(cid: str) -> set[str]:
     c = get_cluster(cid)
     return {e["ws"] for e in c["events"] if e.get("ws")} if c else set()
-
-
-def decline(cluster: str, reason: str) -> None:
-    """Record 'no asset needed': back to counting with a cooldown."""
-    with state_lock():
-        led = _load()
-        c = led["clusters"].get(cluster)
-        if c is None:
-            raise KeyError(cluster)
-        c["state"], c["reason"] = "counting", str(reason)[:500]
-        c["cooldown_until"] = _now() + COOLDOWN
-        write_json(LEDGER, led)
-        audit.append("decline", cluster=cluster, reason=c["reason"])

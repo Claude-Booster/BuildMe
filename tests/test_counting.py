@@ -214,12 +214,12 @@ PROMPTS = [
 ]
 
 
-def test_max_open_then_freed_by_decline(rhome, clock):
+def test_max_open_then_freed_by_return_to_counting(rhome, clock):
     for p in PROMPTS[:3]:
         assert _signal(p, p[:3]) is not None
     assert _signal(PROMPTS[3], "z") is None  # 4th held back
     cid = next(k for k, v in clusters().items() if v["state"] == "signaled")
-    ledger.decline(cid, "no asset needed")
+    ledger.set_cluster_state(cid, "counting", cooldown=True)
     assert clusters()[cid]["state"] == "counting"
     clock["now"] += 15 * DAY
     out = occ("zz", PROMPTS[3])
@@ -229,22 +229,13 @@ def test_max_open_then_freed_by_decline(rhome, clock):
 def test_cooldown_boundary(rhome, clock):
     _signal(P1, "a")
     cid = next(iter(clusters()))
-    ledger.decline(cid, "nope")
+    ledger.set_cluster_state(cid, "counting", cooldown=True)
     clock["now"] += 14 * DAY - 1
     assert occ("x") is None
     assert clusters()[cid]["state"] == "counting"
     clock["now"] += 2
     out = occ("y")
     assert out and "REUSE THRESHOLD" in out
-
-
-def test_decline_audited(rhome, clock):
-    _signal(P1, "a")
-    cid = next(iter(clusters()))
-    ledger.decline(cid, "no asset needed")
-    ok, n = audit.verify()
-    assert ok and n >= 1
-    assert clusters()[cid]["reason"] == "no asset needed"
 
 
 def test_signaled_expires_after_7_days(rhome, clock):
