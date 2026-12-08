@@ -15,9 +15,21 @@ import argparse  # noqa: E402
 import getpass  # noqa: E402
 import json  # noqa: E402
 
-from reusectl_core import audit, hooks, lifecycle  # noqa: E402
+HOOK_NAMES = ("session", "capture", "stop", "guard")
 
-HOOKS = {"session": hooks.session, "capture": hooks.capture, "stop": hooks.stop}
+
+def _run_hook(name: str) -> int:
+    """Hooks are dispatched before any other core import. A PreToolUse hook that fails
+    must exit 2 (blocking); any other failure exit would let the tool call proceed."""
+    try:
+        from reusectl_core import hooks
+
+        getattr(hooks, name)()
+    except Exception as exc:  # noqa: BLE001 - import or hook failure
+        if name == "guard":
+            print(f"reusectl guard unavailable ({type(exc).__name__}); closed", file=sys.stderr)
+            sys.exit(2)
+    return 0
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -51,15 +63,22 @@ def _parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _lifecycle():
+    from reusectl_core import lifecycle
+
+    return lifecycle
+
+
 def _read_bytes(path: str, what: str) -> bytes:
     try:
         with open(path, "rb") as f:
             return f.read()
     except OSError as e:
-        raise lifecycle.LifecycleError(f"cannot read {what}: {e.strerror or e}") from None
+        raise _lifecycle().LifecycleError(f"cannot read {what}: {e.strerror or e}") from None
 
 
 def _dispatch(a: argparse.Namespace, argv: list[str]) -> int:
+    lifecycle = _lifecycle()
     c = a.cmd
     if c == "status":
         print(json.dumps(lifecycle.status(a.id), indent=2))
@@ -80,7 +99,13 @@ def _dispatch(a: argparse.Namespace, argv: list[str]) -> int:
     elif c == "hash":
         print(lifecycle.hash_of(a.id))
     elif c == "approve":
-        lifecycle.approve(a.id, a.by or getpass.getuser())
+        try:
+            user = getpass.getuser()
+        except Exception:  # noqa: BLE001
+            raise lifecycle.LifecycleError("cannot determine the OS user") from None
+        name = (a.by or user).strip()
+        # the OS user is recorded next to the typed name in the approval and audit record
+        lifecycle.approve(a.id, f"{name} (os_user={user})")
     elif c == "promote":
         lifecycle.promote(a.id)
     elif c == "rollback":
@@ -88,6 +113,8 @@ def _dispatch(a: argparse.Namespace, argv: list[str]) -> int:
     elif c == "reject":
         lifecycle.reject(a.id, a.reason)
     elif c == "verify-audit":
+        from reusectl_core import audit
+
         ok, n = audit.verify()
         print(f"audit ok ({n} records)" if ok else f"audit FAILED at record {n}")
         return 0 if ok else 1
@@ -96,12 +123,8 @@ def _dispatch(a: argparse.Namespace, argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if len(argv) == 1 and argv[0] in HOOKS:
-        HOOKS[argv[0]]()
-        return 0
-    if argv == ["guard"]:
-        hooks.guard()
-        return 0
+    if len(argv) == 1 and argv[0] in HOOK_NAMES:
+        return _run_hook(argv[0])
     a = _parser().parse_args(argv)  # argparse errors exit 2 with usage
     try:
         return _dispatch(a, argv)
@@ -110,10 +133,13 @@ def main(argv: list[str] | None = None) -> int:
             f"reusectl: unknown cluster or candidate: {e.args[0] if e.args else ''}",
             file=sys.stderr,
         )
-    except lifecycle.LifecycleError as e:
-        print(f"reusectl: {e}", file=sys.stderr)
     except OSError as e:
         print(f"reusectl: {e.strerror or type(e).__name__}", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 - never show a traceback
+        if type(e).__name__ == "LifecycleError":  # refusal; message is meant for the user
+            print(f"reusectl: {e}", file=sys.stderr)
+        else:
+            print(f"reusectl: internal error ({type(e).__name__})", file=sys.stderr)
     return 1
 
 

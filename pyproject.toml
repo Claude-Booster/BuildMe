@@ -12,6 +12,7 @@ dev = ["pytest", "ruff"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = ["slow: real-subprocess smoke tests (deselect with -m \"not slow\")"]
 
 [tool.ruff]
 line-length = 100

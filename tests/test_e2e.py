@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -26,12 +28,27 @@ NAME = "invoice-export-helper"
 
 
 class Env:
-    def __init__(self, rhome: Path, tmp: Path):
+    """Drives the launcher. In-process (default) calls reusectl.main; install() + inproc=False
+    switches to real subprocesses of a copied launcher."""
+
+    def __init__(self, rhome: Path, tmp: Path, monkeypatch, capsys):
         self.home = rhome
         self.ws = tmp / "workspace"
         self.ws.mkdir()
-        bin_dir = rhome / "bin"
-        bin_dir.mkdir(parents=True)
+        self.mp = monkeypatch
+        self.capsys = capsys
+        self.inproc = True
+        self.launcher = None
+        self.env = os.environ.copy()
+        self.env.pop("CLAUDE_CODE_SESSION_ID", None)
+        self.env["PYTHONDONTWRITEBYTECODE"] = "1"
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+        (rhome / "tmp").mkdir(parents=True, exist_ok=True)
+
+    def install(self):
+        """Copy launcher + package to REUSE_HOME/bin and use real subprocesses."""
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / "reusectl.py", bin_dir / "reusectl.py")
         shutil.copytree(
             ROOT / "reusectl_core",
@@ -39,17 +56,25 @@ class Env:
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
         self.launcher = str(bin_dir / "reusectl.py")
-        self.env = os.environ.copy()
-        self.env.pop("CLAUDE_CODE_SESSION_ID", None)
-        (rhome / "tmp").mkdir(parents=True, exist_ok=True)
+        self.inproc = False
 
     def run(self, *args, stdin=b"", env=None):
-        return subprocess.run(
-            [sys.executable, self.launcher, *args],
-            input=stdin,
-            capture_output=True,
-            env=env or self.env,
-            timeout=30,
+        if not self.inproc:
+            return subprocess.run(
+                [sys.executable, self.launcher, *args],
+                input=stdin,
+                capture_output=True,
+                env=env or self.env,
+                timeout=60,
+            )
+        self.mp.setattr(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(stdin)))
+        try:
+            code = reusectl.main(list(args))
+        except SystemExit as e:
+            code = e.code
+        cap = self.capsys.readouterr()
+        return types.SimpleNamespace(
+            returncode=code, stdout=cap.out.encode("utf-8"), stderr=cap.err.encode("utf-8")
         )
 
     def hook(self, sub, payload):
@@ -144,8 +169,8 @@ class Env:
 
 
 @pytest.fixture
-def e2e(rhome, tmp_path):
-    return Env(rhome, tmp_path)
+def e2e(rhome, tmp_path, monkeypatch, capsys):
+    return Env(rhome, tmp_path, monkeypatch, capsys)
 
 
 @pytest.fixture
@@ -163,7 +188,10 @@ def human(monkeypatch, capsys):
     return _run
 
 
-def test_full_flow(e2e, human):
+@pytest.mark.parametrize("real", [False, pytest.param(True, marks=pytest.mark.slow)])
+def test_full_flow(e2e, human, real):
+    if real:  # real launcher subprocesses for hooks/propose/review (human steps stay in-process)
+        e2e.install()
     # 3 similar prompts through the capture + stop hooks -> threshold signal
     cluster = e2e.signal(fast=False)
     assert cluster.startswith("c-")
@@ -280,7 +308,9 @@ def test_model_run_human_commands_denied_by_guard(e2e):
         assert out["permissionDecision"] == "deny", argv
 
 
+@pytest.mark.slow
 def test_non_tty_approve_refused_in_subprocess(e2e):
+    e2e.install()
     cluster = e2e.signal()
     p, cid = e2e.propose(cluster)
     assert e2e.review(cid).returncode == 0
@@ -323,13 +353,17 @@ def _pty_run(args, answer, env):
             buf += chunk
         elif proc.poll() is not None:
             break
+    if proc.poll() is None:
+        proc.kill()
     proc.wait(timeout=10)
     os.close(master)
     return proc.returncode, buf.decode("utf-8", "replace")
 
 
 @needs_pty
+@pytest.mark.slow
 def test_pty_approve_promote_rollback(e2e):
+    e2e.install()
     cluster = e2e.signal()
     p, cid = e2e.propose(cluster)
     assert e2e.review(cid).returncode == 0
@@ -345,13 +379,14 @@ def test_pty_approve_promote_rollback(e2e):
 
 
 @needs_pty
+@pytest.mark.slow
 def test_pty_defeats_isatty_documented(e2e):
     """Documented limitation: require_human() is a speed bump, not a security boundary.
 
     Anything able to allocate a pty (a model with a POSIX shell) satisfies isatty().
     The guard denying approve/promote/rollback/reject commands is the real barrier.
     """
-    code = "from reusectl_core import lifecycle; lifecycle.require_human(); print('PASSED')"
-    env = {**e2e.env, "PYTHONPATH": str(ROOT)}
-    rc, out = _pty_run([sys.executable, "-c", code], None, env)
-    assert rc == 0 and "PASSED" in out
+    code = "from reusectl_core import lifecycle; lifecycle.require_human()"
+    env = {**e2e.env, "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
+    rc, _ = _pty_run([sys.executable, "-c", code], None, env)
+    assert rc == 0  # require_human() raised nothing; output is dropped on some platforms
