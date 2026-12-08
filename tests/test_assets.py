@@ -59,6 +59,7 @@ def test_agent_frontmatter_and_tools():
     assert set(fm) <= AGENT_FIELDS
     assert fm["name"] == "reuse-reviewer"
     assert fm["model"] == "inherit" and fm["effort"] == "max"
+    assert {"Read", "Grep", "Glob"} <= set(tools(fm["tools"]))
     check_tools(tools(fm["tools"]), ["inventory", "review", "status", "hash"])
     assert "hash <id>" in body
     assert "untrusted" in body.lower()
@@ -93,8 +94,14 @@ def test_claude_block():
 
 
 def test_inline_commands_have_no_shell_metachars():
+    expected = {SKILL: {"inventory", "status", "propose", "decline"},
+                AGENT: {"inventory", "hash", "review"}}
     for p in (SKILL, AGENT):
         _, body = parse(p)
+        assert body.count("`") % 2 == 0, p
+        seen = set()
         for cmd in re.findall(r"`([^`]*)`", body):
             if "reusectl" in cmd or "{{REUSECTL}}" in cmd:
                 assert not set(";&|$<>") & set(re.sub(r"<[^<>]*>", "", cmd)), cmd
+                seen.add(cmd.split()[1] if len(cmd.split()) > 1 else "")
+        assert expected[p] <= seen, (p, seen)
