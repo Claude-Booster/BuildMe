@@ -8,7 +8,7 @@ Run these in your own terminal, not through Claude. `reusectl` below stands for 
 2. Type `Review candidate <id>.`
 3. The reviewer writes a verdict. It is advice only.
 
-The reviewer's `review` command needs a fresh guard attestation, which expires after 60 seconds and works once. If it reports an expired attestation, ask the reviewer to run the command again. On Windows, quote any path that contains spaces.
+The reviewer's `review` command needs a fresh guard attestation, which expires after 60 seconds and works once. If it reports an expired attestation, ask the reviewer to run the command again. On Windows, give the reviewer paths in single quotes, with forward slashes, or relative to the current folder. An unquoted `C:\dir\file.md` is read differently by the guard and is denied.
 
 ## Approve and activate
 
