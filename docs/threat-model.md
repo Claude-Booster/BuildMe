@@ -28,6 +28,7 @@ BuildMe is a tripwire and a human checkpoint, not a sandbox.
 - **Hash privacy.** Token hashes use a salt stored on the same disk, so they are pseudonymous, not private.
 
 - **Runtime-computed paths and hard links.** Commands that build a path at run time (`find ... -exec`, `Join-Path`), names assembled from variables, and hard links are not seen by the guard.
+- **Guard failure on older Claude Code.** The installer sets `"onFailure": "block"` on the guard hook, so a guard that crashes, times out or prints invalid output blocks the tool call. That field needs Claude Code v2.1.295 or later. On older versions a timed-out guard does not block the call. How those versions treat the unknown field is unverified.
 
 ## Optional hardening
 

@@ -105,7 +105,7 @@ def _dispatch(a: argparse.Namespace, argv: list[str]) -> int:
             user = getpass.getuser()
         except Exception:  # noqa: BLE001
             raise lifecycle.LifecycleError("cannot determine the OS user") from None
-        name = (a.by or user).strip()
+        name = (a.by or "").strip() or user
         # the OS user is recorded next to the typed name in the approval and audit record
         lifecycle.approve(a.id, f"{name} (os_user={user})")
     elif c == "promote":

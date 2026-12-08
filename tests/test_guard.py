@@ -1073,6 +1073,7 @@ def test_regate3_short_name_after_padding_denied_fast(creuse, monkeypatch):
 
 # ---------------- PowerShell propose/review positive path ----------------
 
+
 @pytest.mark.parametrize("prefix", ["", "& "])
 def test_powershell_review_and_propose_attested(rhome, ws, ctx, prefix):
     for sub, args, key_arg in (("review", "c7 f", "c7"), ("propose", "f g", "f")):
