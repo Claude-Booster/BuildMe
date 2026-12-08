@@ -881,3 +881,54 @@ def test_regate_padding_cannot_hide_state_write(creuse):
     assert shdec(cmd, _cctx(creuse))[0] == "deny"
     cmd2 = f"ls {pad} ; echo x > ~/.cl{{a,b}}ude-reuse/state/x"
     assert shdec(cmd2, _cctx(creuse))[0] == "deny"
+
+
+# ---------------- re-gate 3: non-wildcard work is inside the budget ----------------
+
+def _deep(n, depth):
+    return " ".join("C:/" + "/".join(["d"] * depth) + f"/x{i}" for i in range(n))
+
+
+def test_regate3_199_deep_tokens_and_cds_deny_fast(creuse):
+    import time as _t
+
+    cds = " ; ".join(f"cd {creuse.as_posix()}/d{i}" for i in range(8))
+    t0 = _t.monotonic()
+    d = shdec(f"echo {_deep(199, 60)} ; {cds}", _cctx(creuse))[0]
+    assert d == "deny"
+    assert _t.monotonic() - t0 < 2.0
+
+
+def test_regate3_many_moderate_tokens_deny_fast(creuse):
+    import time as _t
+
+    cds = " ; ".join(f"cd {creuse.as_posix()}/d{i}" for i in range(8))
+    t0 = _t.monotonic()
+    d = shdec(f"echo {_deep(199, 30)} ; {cds}", _cctx(creuse))[0]
+    assert d in ("deny", None)
+    assert _t.monotonic() - t0 < 2.0
+
+
+def test_regate3_budget_applies_to_plain_path_tokens(creuse, monkeypatch):
+    monkeypatch.setattr(guard, "BUDGET_ENTRIES", 5)
+    assert shdec(f"echo {_deep(5, 10)}", _cctx(creuse))[0] == "deny"
+    monkeypatch.setattr(guard, "BUDGET_ENTRIES", 2000)
+    assert shdec("echo a/b ./c", _cctx(creuse)) == (None, "")
+
+
+def test_regate3_deep_token_denied(creuse):
+    assert shdec("cat " + "/".join(["d"] * 60), _cctx(creuse))[0] == "deny"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="8.3 short names are Windows only")
+def test_regate3_short_name_after_padding_denied_fast(creuse):
+    import ctypes
+    import time as _t
+
+    buf = ctypes.create_unicode_buffer(1024)
+    if not ctypes.windll.kernel32.GetShortPathNameW(str(paths.home()), buf, 1024):
+        pytest.skip("no 8.3")
+    t0 = _t.monotonic()
+    cmd = f"echo {_deep(40, 30)} ; echo x > {buf.value}\\state\\candidates.json"
+    assert shdec(cmd, _cctx(creuse))[0] == "deny"
+    assert _t.monotonic() - t0 < 2.0

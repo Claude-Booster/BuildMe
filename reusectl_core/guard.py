@@ -33,7 +33,8 @@ _ASK_RE = re.compile(
 _CLAUDE_RE = re.compile(r"(?<![\w-])claude(?:\.exe|\.cmd)?(?![\w-])")
 _TOKEN_RE = re.compile(r"[^\s\"'`;&|<>()=]+")
 MAX_TOKENS = 200
-BUDGET_SECONDS = 0.5
+BUDGET_SECONDS = 1.5
+MAX_DEPTH = 40
 BUDGET_ENTRIES = 2000
 MAX_BRACE = 64
 _CD_RE = re.compile(
@@ -87,7 +88,12 @@ def _canon(p: str) -> str:
     return "/".join(out)
 
 
+_METER = None  # active _Meter while a budgeted scan runs (single-threaded hook process)
+
+
 def _real(p: str) -> Path:
+    if _METER is not None:
+        _METER.tick()
     return Path(os.path.normcase(os.path.realpath(p)))
 
 
@@ -149,6 +155,8 @@ def _same_walk(a: str, root: Path) -> bool:
             return False
         cur = os.path.abspath(a)
         for _ in range(64):
+            if _METER is not None:
+                _METER.tick()
             if os.path.exists(cur) and os.path.samefile(cur, root):
                 return True
             nxt = os.path.dirname(cur)
@@ -328,21 +336,26 @@ def _bases(command: str, cwd: str) -> list[str]:
 def _path_scan(command: str, cwd: str) -> str | None:
     """'deny' if a token reaches REUSE_HOME (or cannot be analysed in budget), 'ask' if a
     wildcard reaches an asset dir, else None."""
-    root = _real(str(paths.home()))
+    global _METER
     meter = _Meter()
     seen = 0
     verdict = None
+    _METER = meter
     try:
+        root = _real(str(paths.home()))
         bases = _bases(command, cwd)
-        for tok in _TOKEN_RE.findall(command):
-            if not (any(c in tok for c in "*?[{/\\~") or ".." in tok):
-                continue
+        toks = [t for t in _TOKEN_RE.findall(command)
+                if any(c in t for c in "*?[{/\\~") or ".." in t]
+        # 8.3 short names are the likeliest alias of the state dir: check them first
+        toks.sort(key=lambda t: 0 if re.search(r"~\d", t) else 1)
+        for tok in toks:
             seen += 1
-            if seen > MAX_TOKENS:
+            if seen > MAX_TOKENS or len(re.split(r"[\\/]", tok)) > MAX_DEPTH:
                 return "deny"
             _abs(os.path.expandvars(tok), bases[0])  # raises _DevicePath for device aliases
             for alt in dict.fromkeys(_braces(os.path.expandvars(tok))):
                 for base in bases:
+                    meter.tick()
                     if _has_glob(alt):
                         g = _glob_decision(alt, base, meter)
                         if g == "deny":
@@ -361,6 +374,8 @@ def _path_scan(command: str, cwd: str) -> str | None:
         return "deny"
     except (OSError, ValueError):
         return "deny"
+    finally:
+        _METER = None
     return verdict
 
 
