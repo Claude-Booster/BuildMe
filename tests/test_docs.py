@@ -78,5 +78,6 @@ def test_reduced_motion_disables_animation():
 
 def test_state_diagram_has_every_status():
     text = (ROOT / "docs" / "img" / "states.svg").read_text(encoding="utf-8")
-    for status in ("inactive", "reviewed", "needs-revision", "rejected", "approved", "promoted", "rolled-back"):
+    statuses = ("inactive", "reviewed", "needs-revision", "rejected", "approved", "promoted", "rolled-back")
+    for status in statuses:
         assert f">{status}<" in text, status
