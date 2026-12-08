@@ -1,5 +1,7 @@
 # BuildMe
 
+[![CI](https://github.com/Claude-Booster/BuildMe/actions/workflows/ci.yml/badge.svg)](https://github.com/Claude-Booster/BuildMe/actions/workflows/ci.yml)
+
 ![BuildMe lifecycle: a repeated task is counted, staged as an inactive candidate, reviewed in a separate session, and activated only by a human](docs/img/lifecycle.svg)
 
 Claude Code repeats itself. BuildMe notices when you have done the same kind of task **three times**, lets Claude *propose* a reusable skill, subagent, rule or script, and keeps that proposal **inactive** until a separate reviewer session checks it and **you** approve it.
@@ -11,7 +13,7 @@ Claude never writes into your active setup on its own. Every step is logged, eve
 ```bash
 git clone https://github.com/Claude-Booster/BuildMe.git
 cd BuildMe
-python install.py --dry-run   # shows exactly what will change
+python install.py --dry-run   # shows exactly what will change (use python3 or, on Windows, py if python is not found)
 python install.py             # installs; backs up settings.json first
 ```
 
@@ -21,7 +23,7 @@ Needs Python 3.10 or newer. Works on Windows, macOS and Linux. No packages to in
 
 1. **Count.** A hook compares each finished task to earlier ones using salted token hashes. Your prompts are never stored.
 2. **Propose.** On the third repeat, Claude is asked to decide whether a reusable asset is justified and to check it does not duplicate anything you already have. It stages an inactive candidate or records that none is needed.
-3. **Review.** In a new terminal run `claude --agent reuse-reviewer`. This independent session reads the candidate and gives a verdict.
+3. **Review.** In a new terminal run `claude --agent reuse-reviewer --model <most capable model>`. This independent session reads the candidate and gives a verdict.
 4. **Approve.** You run `reusectl approve` and `reusectl promote` in your own terminal. You see who created and reviewed it before you confirm.
 
 ![Candidate status machine](docs/img/states.svg)
@@ -43,9 +45,9 @@ More detail: [runbook](docs/runbook.md), [architecture](docs/architecture.md), [
 
 ## What it protects against, and what it does not
 
-BuildMe stops an over-eager or prompt-injected model from changing your Claude setup. Direct writes, shell commands that touch your assets, edits to candidates after review, and self-review are all blocked or sent to you for a decision.
+BuildMe stops an over-eager or prompt-injected model from changing your Claude setup. Direct writes, shell commands that touch your assets, edits to candidates after review, and self-review are refused or sent to you for a decision, as tripwires.
 
-It does **not** stop a hostile program running as your own user. Read the [threat model](docs/threat-model.md) before relying on it.
+It does **not** stop a hostile program running as your own user. It also does not cover a model that writes a script into `~/.claude-reuse/tmp/` and runs it, or one that fakes an interactive terminal. On macOS and Linux the Claude Code sandbox `denyWrite` setting closes these (see the threat model). Read the [threat model](docs/threat-model.md) before relying on it.
 
 ## Develop
 

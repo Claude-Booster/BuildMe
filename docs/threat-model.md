@@ -15,7 +15,8 @@ An over-eager or prompt-injected Claude Code model, working through Claude Code 
 - A guard hook allows only exact `reusectl` commands, denies writes under `~/.claude-reuse` (except `tmp/`), and asks you before anything touches your asset folders.
 - Candidate status lives in one state file, bound to content hashes recomputed at review, approve and promote.
 - Review needs a recorded, single-use attestation from a different session running the reviewer agent.
-- Approve and promote need an interactive terminal.
+- Approve, promote, rollback and reject need an interactive terminal.
+- A review from a nested `claude -p` session is refused, and `Agent(reuse-reviewer)` is denied in permissions.
 
 ## What it does not defend against
 

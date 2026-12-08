@@ -7,10 +7,10 @@
     .s{font:12px Georgia,'Times New Roman',serif;fill:#3b4f5c}
     .m{font:12px ui-monospace,Consolas,'Courier New',monospace;fill:#12232E}
     .h{font:700 22px Georgia,'Times New Roman',serif;fill:#12232E}
-    .deny{font:700 12px ui-monospace,Consolas,monospace;fill:#B3342B}
+    .deny{font:700 12px ui-monospace,Consolas,'Courier New',monospace;fill:#B3342B}
     @keyframes move{
-      0%{transform:translateX(0px)}
-      10%{transform:translateX(0px)}
+      0%{transform:translateX(0)}
+      10%{transform:translateX(0)}
       22%{transform:translateX(160px)}
       30%{transform:translateX(160px)}
       40%{transform:translateX(330px)}
@@ -26,86 +26,84 @@
     @keyframes tick1{0%,1%{opacity:0}2%,100%{opacity:1}}
     @keyframes tick2{0%,3%{opacity:0}4%,100%{opacity:1}}
     @keyframes tick3{0%,5%{opacity:0}6%,100%{opacity:1}}
-    @keyframes reset{0%,96%{opacity:1}99%,100%{opacity:0}}
     @keyframes denyflash{0%,60%{opacity:0}62%,66%{opacity:1}68%,100%{opacity:0}}
     @keyframes denyflash2{0%,40%{opacity:0}42%,46%{opacity:1}48%,100%{opacity:0}}
-    @keyframes g0{0%,0%{opacity:.0}0%,12%{opacity:1}15%,100%{opacity:0}}
-    .g0{animation:g0 14s infinite}
-    @keyframes g1{0%,17%{opacity:.0}20%,32%{opacity:1}35%,100%{opacity:0}}
-    .g1{animation:g1 14s infinite}
-    @keyframes g2{0%,35%{opacity:.0}38%,50%{opacity:1}53%,100%{opacity:0}}
-    .g2{animation:g2 14s infinite}
-    @keyframes g3{0%,53%{opacity:.0}56%,70%{opacity:1}73%,100%{opacity:0}}
-    .g3{animation:g3 14s infinite}
-    @keyframes g4{0%,73%{opacity:.0}76%,88%{opacity:1}91%,100%{opacity:0}}
-    .g4{animation:g4 14s infinite}
-    @keyframes g5{0%,89%{opacity:.0}92%,100%{opacity:1}100%,100%{opacity:0}}
-    .g5{animation:g5 14s infinite}
+    @keyframes g0{0%,100%{opacity:0}0%,12%{opacity:1}15%{opacity:0}}
+    @keyframes g1{0%,17%{opacity:0}20%,32%{opacity:1}35%,100%{opacity:0}}
+    @keyframes g2{0%,35%{opacity:0}38%,50%{opacity:1}53%,100%{opacity:0}}
+    @keyframes g3{0%,53%{opacity:0}56%,70%{opacity:1}73%,100%{opacity:0}}
+    @keyframes g4{0%,73%{opacity:0}76%,88%{opacity:1}91%,100%{opacity:0}}
+    @keyframes g5{0%,89%{opacity:0}92%,100%{opacity:1}}
+    .g0{animation:g0 14s infinite}.g1{animation:g1 14s infinite}.g2{animation:g2 14s infinite}
+    .g3{animation:g3 14s infinite}.g4{animation:g4 14s infinite}.g5{animation:g5 14s infinite}
     #token{animation:move 14s linear infinite,tint 14s infinite}
     .k1{animation:tick1 14s infinite}.k2{animation:tick2 14s infinite}.k3{animation:tick3 14s infinite}
     .d1{animation:denyflash 14s infinite}.d2{animation:denyflash2 14s infinite}
     @media (prefers-reduced-motion:reduce){
-      #token,.k1,.k2,.k3,.d1,.d2,[class^=g]{animation:none}
+      #token,.k1,.k2,.k3,.d1,.d2,.g0,.g1,.g2,.g3,.g4,.g5{animation:none}
       #token{transform:translateX(820px);fill:#2E6F4E}
-      .k1,.k2,.k3{opacity:1}
+      .k1,.k2,.k3,.d1,.d2{opacity:1}
     }
   </style>
   <rect class="bg" width="960" height="330"/>
   <text x="40" y="52" class="h">Three repeats in. Nothing runs until a human says so.</text>
   <line x1="70" y1="142" x2="890" y2="142" stroke="#12232E" stroke-width="1.5" stroke-dasharray="2 6"/>
+
   <g>
-    <rect class="g0" x="18" y="96" width="104" height="92" rx="10" fill="none" stroke="#12232E" stroke-width="5" opacity="0"/>
-    <rect x="24" y="102" width="92" height="80" rx="7" fill="#fff" stroke="#12232E" stroke-width="2"/>
-    <text x="70" y="138" text-anchor="middle" class="t">Prompts</text>
-    <text x="70" y="158" text-anchor="middle" class="s">3 similar tasks</text>
+    <rect class="g0" x="4" y="92" width="132" height="100" rx="11" fill="none" stroke="#12232E" stroke-width="5" opacity="0"/>
+    <rect x="10" y="98" width="120" height="88" rx="8" fill="#fff" stroke="#12232E" stroke-width="2"/>
+    <text x="70" y="122" text-anchor="middle" class="t">Prompts</text>
+    <text x="70" y="172" text-anchor="middle" class="s">3 similar tasks</text>
   </g>
   <g>
-    <rect class="g1" x="178" y="96" width="104" height="92" rx="10" fill="none" stroke="#12232E" stroke-width="5" opacity="0"/>
-    <rect x="184" y="102" width="92" height="80" rx="7" fill="#fff" stroke="#12232E" stroke-width="2"/>
-    <text x="230" y="138" text-anchor="middle" class="t">Ledger</text>
-    <text x="230" y="158" text-anchor="middle" class="s">salted hashes only</text>
+    <rect class="g1" x="164" y="92" width="132" height="100" rx="11" fill="none" stroke="#12232E" stroke-width="5" opacity="0"/>
+    <rect x="170" y="98" width="120" height="88" rx="8" fill="#fff" stroke="#12232E" stroke-width="2"/>
+    <text x="230" y="122" text-anchor="middle" class="t">Ledger</text>
+    <text x="230" y="172" text-anchor="middle" class="s">hashes only</text>
   </g>
   <g>
-    <rect class="g2" x="348" y="96" width="104" height="92" rx="10" fill="none" stroke="#D9921F" stroke-width="5" opacity="0"/>
-    <rect x="354" y="102" width="92" height="80" rx="7" fill="#fff" stroke="#D9921F" stroke-width="2" stroke-dasharray="6 5"/>
-    <text x="400" y="138" text-anchor="middle" class="t">Quarantine</text>
-    <text x="400" y="158" text-anchor="middle" class="s">inactive candidate</text>
+    <rect class="g2" x="334" y="92" width="132" height="100" rx="11" fill="none" stroke="#D9921F" stroke-width="5" opacity="0"/>
+    <rect x="340" y="98" width="120" height="88" rx="8" fill="#fff" stroke="#D9921F" stroke-width="2" stroke-dasharray="6 5"/>
+    <text x="400" y="122" text-anchor="middle" class="t">Quarantine</text>
+    <text x="400" y="172" text-anchor="middle" class="s">inactive</text>
   </g>
   <g>
-    <rect class="g3" x="518" y="96" width="104" height="92" rx="10" fill="none" stroke="#12232E" stroke-width="5" opacity="0"/>
-    <rect x="524" y="102" width="92" height="80" rx="7" fill="#fff" stroke="#12232E" stroke-width="2"/>
-    <text x="570" y="138" text-anchor="middle" class="t">Reviewer</text>
-    <text x="570" y="158" text-anchor="middle" class="s">separate session</text>
+    <rect class="g3" x="504" y="92" width="132" height="100" rx="11" fill="none" stroke="#12232E" stroke-width="5" opacity="0"/>
+    <rect x="510" y="98" width="120" height="88" rx="8" fill="#fff" stroke="#12232E" stroke-width="2"/>
+    <text x="570" y="122" text-anchor="middle" class="t">Reviewer</text>
+    <text x="570" y="172" text-anchor="middle" class="s">separate session</text>
   </g>
   <g>
-    <rect class="g4" x="688" y="96" width="104" height="92" rx="10" fill="none" stroke="#2E6F4E" stroke-width="5" opacity="0"/>
-    <rect x="694" y="102" width="92" height="80" rx="7" fill="#fff" stroke="#2E6F4E" stroke-width="2"/>
-    <text x="740" y="138" text-anchor="middle" class="t">Human key</text>
-    <text x="740" y="158" text-anchor="middle" class="s">approve + promote</text>
+    <rect class="g4" x="674" y="92" width="132" height="100" rx="11" fill="none" stroke="#2E6F4E" stroke-width="5" opacity="0"/>
+    <rect x="680" y="98" width="120" height="88" rx="8" fill="#fff" stroke="#2E6F4E" stroke-width="2"/>
+    <text x="740" y="122" text-anchor="middle" class="t">Human key</text>
+    <text x="740" y="172" text-anchor="middle" class="s">approve, promote</text>
   </g>
   <g>
-    <rect class="g5" x="838" y="96" width="104" height="92" rx="10" fill="none" stroke="#2E6F4E" stroke-width="5" opacity="0"/>
-    <rect x="844" y="102" width="92" height="80" rx="7" fill="#fff" stroke="#2E6F4E" stroke-width="2"/>
-    <text x="890" y="138" text-anchor="middle" class="t">Active</text>
-    <text x="890" y="158" text-anchor="middle" class="s">restart to load</text>
+    <rect class="g5" x="824" y="92" width="132" height="100" rx="11" fill="none" stroke="#2E6F4E" stroke-width="5" opacity="0"/>
+    <rect x="830" y="98" width="120" height="88" rx="8" fill="#fff" stroke="#2E6F4E" stroke-width="2"/>
+    <text x="890" y="122" text-anchor="middle" class="t">Active</text>
+    <text x="890" y="172" text-anchor="middle" class="s">restart to load</text>
   </g>
+
   <g transform="translate(70,0)">
     <circle id="token" cx="0" cy="142" r="9" fill="#D9921F" stroke="#12232E" stroke-width="2"/>
   </g>
   <g>
-    <rect class="k1" x="52" y="80" width="10" height="10" fill="#12232E" opacity="0"/>
-    <rect class="k2" x="68" y="80" width="10" height="10" fill="#12232E" opacity="0"/>
-    <rect class="k3" x="84" y="80" width="10" height="10" fill="#12232E" opacity="0"/>
+    <rect class="k1" x="52" y="78" width="10" height="10" fill="#12232E" opacity="0"/>
+    <rect class="k2" x="68" y="78" width="10" height="10" fill="#12232E" opacity="0"/>
+    <rect class="k3" x="84" y="78" width="10" height="10" fill="#12232E" opacity="0"/>
   </g>
+
   <g>
-    <line x1="400" y1="196" x2="400" y2="236" stroke="#B3342B" stroke-width="2" stroke-dasharray="3 4"/>
-    <line x1="740" y1="196" x2="740" y2="236" stroke="#B3342B" stroke-width="2" stroke-dasharray="3 4"/>
+    <line x1="400" y1="192" x2="400" y2="236" stroke="#B3342B" stroke-width="2" stroke-dasharray="3 4"/>
+    <line x1="740" y1="192" x2="740" y2="276" stroke="#B3342B" stroke-width="2" stroke-dasharray="3 4"/>
     <rect x="130" y="236" width="360" height="30" rx="5" fill="#fff" stroke="#B3342B" stroke-width="1.5"/>
     <text x="142" y="256" class="m">model writes to ~/.claude/**  asks first</text>
-    <text class="deny d2" x="498" y="256">DENIED  state/ + attest/</text>
+    <text class="deny d2" x="500" y="256">DENIED  state/ + attest/</text>
     <rect x="560" y="276" width="330" height="30" rx="5" fill="#fff" stroke="#B3342B" stroke-width="1.5"/>
     <text x="572" y="296" class="m">model runs approve / promote</text>
-    <text class="deny d1" x="428" y="296" text-anchor="end">DENIED</text>
+    <text class="deny d1" x="552" y="296" text-anchor="end">DENIED</text>
   </g>
-  <text x="40" y="318" class="s">guard hook: exact-command allowlist, hashes bound at review, approve and promote</text>
+  <text x="40" y="320" class="s">guard hook: exact-command allowlist, hashes bound at review, approve and promote</text>
 </svg>

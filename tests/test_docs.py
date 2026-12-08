@@ -54,6 +54,29 @@ def test_readme_embeds_both_graphics():
 
 def test_docs_do_not_mention_removed_features():
     for md in MARKDOWN:
-        text = md.read_text(encoding="utf-8").lower()
-        assert "copilot" not in text, md.name
-        assert "python3" not in text, md.name
+        assert "copilot" not in md.read_text(encoding="utf-8").lower(), md.name
+
+
+def test_no_personal_data_or_local_paths():
+    patterns = [r"[A-Za-z]:\\Users\\", r"/Users/\w", r"/home/\w", r"[\w.+-]+@[\w-]+\.[a-z]{2,}"]
+    for f in [*MARKDOWN, *SVGS]:
+        text = f.read_text(encoding="utf-8")
+        for pat in patterns:
+            assert not re.search(pat, text), f"{f.name}: {pat}"
+
+
+def test_svgs_have_description():
+    for svg in SVGS:
+        assert "<desc" in svg.read_text(encoding="utf-8"), svg.name
+
+
+def test_reduced_motion_disables_animation():
+    text = (ROOT / "docs" / "img" / "lifecycle.svg").read_text(encoding="utf-8")
+    block = text[text.index("prefers-reduced-motion"):]
+    assert "animation:none" in block
+
+
+def test_state_diagram_has_every_status():
+    text = (ROOT / "docs" / "img" / "states.svg").read_text(encoding="utf-8")
+    for status in ("inactive", "reviewed", "needs-revision", "rejected", "approved", "promoted", "rolled-back"):
+        assert f">{status}<" in text, status

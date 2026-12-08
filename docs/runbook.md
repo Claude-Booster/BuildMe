@@ -16,7 +16,7 @@ reusectl approve <id> "<your name>"   # shows target, files, hash, creator and r
 reusectl promote <id>                 # restart Claude Code afterwards
 ```
 
-Promotion refuses: unreviewed candidates, changed payloads, targets outside the allowlist, protected names, and existing targets.
+Promotion refuses: unapproved candidates, changed payloads, targets outside the allowlist, protected names, and existing targets.
 
 ## Say no
 
