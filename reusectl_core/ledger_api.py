@@ -1,0 +1,14 @@
+"""Ledger interface; implemented by Task 2, imported by Task 4. Names are stable."""
+from __future__ import annotations
+
+
+def get_cluster(cid: str) -> dict | None:
+    raise NotImplementedError
+
+
+def set_cluster_state(cid: str, state: str, cooldown: bool = False) -> None:
+    raise NotImplementedError
+
+
+def workspaces(cid: str) -> set[str]:
+    raise NotImplementedError
