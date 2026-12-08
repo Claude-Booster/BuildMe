@@ -464,6 +464,12 @@ def test_guard_forwards_lazily(rhome, monkeypatch):
     fake.main = lambda: called.append(1)
     monkeypatch.setitem(sys.modules, "reusectl_core.guard", fake)
     monkeypatch.setattr("reusectl_core.guard", fake, raising=False)
+    import io
+
+    class _Stdin:
+        buffer = io.BytesIO(b"{}")
+
+    monkeypatch.setattr(sys, "stdin", _Stdin())
     hooks.guard()
     assert called == [1]
 

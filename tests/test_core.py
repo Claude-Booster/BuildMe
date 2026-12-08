@@ -307,15 +307,14 @@ def test_attest_argv_from_command():
     assert attest.argv_from_command(cmd) == ["propose", "c1", "--name", "a b"]
 
 
-def test_ledger_api_stubs():
+def test_ledger_api_is_implemented_and_reports_unknown_clusters(rhome):
+    """Task 2 implements the Task 1 interface; names and unknown-cluster behaviour are fixed."""
     from reusectl_core import ledger_api
 
-    with pytest.raises(NotImplementedError):
-        ledger_api.get_cluster("c")
-    with pytest.raises(NotImplementedError):
-        ledger_api.set_cluster_state("c", "open")
-    with pytest.raises(NotImplementedError):
-        ledger_api.workspaces("c")
+    assert ledger_api.get_cluster("nope") is None
+    with pytest.raises(KeyError):
+        ledger_api.set_cluster_state("nope", "counting")
+    assert not ledger_api.workspaces("nope")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="junctions are Windows-only")
