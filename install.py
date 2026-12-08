@@ -384,6 +384,20 @@ def _swap_package(ctx: Ctx) -> None:
     shutil.rmtree(old, ignore_errors=True)
 
 
+def _remove_tree(path: Path, attempts: int = 5) -> None:
+    """Remove a directory tree, retrying briefly (Windows can hold deleted folders open).
+
+    Warns on stderr when something is still left so the user is never told it was removed
+    when it was not.
+    """
+    for i in range(attempts):
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return
+        time.sleep(0.2 * (i + 1))
+    print(f"warning: could not fully remove {path}; delete it by hand", file=sys.stderr)
+
+
 # ---------------------------------------------------------------- install
 def install(ctx: Ctx, dry: bool) -> list[str]:
     for need in (ctx.src / "reusectl.py", ctx.src / "reusectl_core"):
@@ -554,8 +568,8 @@ def uninstall(ctx: Ctx, dry: bool) -> list[str]:
                 p.parent.rmdir()  # only if empty; foreign files stay
             except OSError:
                 pass
-    shutil.rmtree(ctx.bin, ignore_errors=True)
-    shutil.rmtree(ctx.meta, ignore_errors=True)
+    _remove_tree(ctx.bin)
+    _remove_tree(ctx.meta)
     return cmd_actions
 
 

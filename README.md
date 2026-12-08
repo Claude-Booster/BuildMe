@@ -17,7 +17,7 @@ python install.py --dry-run   # shows exactly what will change (use python3 or, 
 python install.py             # installs; backs up settings.json first
 ```
 
-Needs Python 3.10 or newer. Works on Windows, macOS and Linux. No packages to install. Remove everything with `python install.py --uninstall`.
+Needs Python 3.10 or newer. Works on Windows, macOS and Linux. No packages to install. `python install.py --uninstall` removes the hooks, the CLAUDE.md block, the skill, the agent and `~/.claude-reuse/bin`, and restores `settings.json`. Your state, backups and promoted assets stay in `~/.claude-reuse`; roll back promoted assets first, then delete that folder to remove everything.
 
 ## How it works
 
@@ -30,12 +30,13 @@ Needs Python 3.10 or newer. Works on Windows, macOS and Linux. No packages to in
 
 ## Everyday commands
 
-Run these in your own terminal. `reusectl` below is `python ~/.claude-reuse/bin/reusectl.py`.
+Run these in your own terminal. `reusectl` below is `python ~/.claude-reuse/bin/reusectl.py` (on Windows use `python "$HOME\.claude-reusein
+eusectl.py"` in PowerShell).
 
 | You want to | Run |
 |---|---|
 | See clusters and candidates | `reusectl status` |
-| Approve a reviewed candidate | `reusectl approve <id> "<your name>"` |
+| Approve a reviewed candidate | `reusectl approve <id> --by "<your name>"` (`--by` defaults to your OS user) |
 | Activate it (then restart Claude Code) | `reusectl promote <id>` |
 | Turn a candidate down (14-day cooldown) | `reusectl reject <id> "<reason>"` |
 | Undo a promotion | `reusectl rollback <id>` |

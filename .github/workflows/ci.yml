@@ -69,3 +69,6 @@ jobs:
           run()
           run()
           run("--uninstall")
+          state = os.path.join(home, ".claude-reuse")
+          for left in ("bin", "install"):
+              assert not os.path.exists(os.path.join(state, left)), f"uninstall left {left}"

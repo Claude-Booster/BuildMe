@@ -12,7 +12,7 @@ Run these in your own terminal, not through Claude. `reusectl` below stands for 
 
 ```bash
 reusectl status
-reusectl approve <id> "<your name>"   # shows target, files, hash, creator and reviewer; type the id to confirm
+reusectl approve <id> --by "<your name>"   # shows target, files, hash, creator and reviewer; type the id to confirm
 reusectl promote <id>                 # restart Claude Code afterwards
 ```
 

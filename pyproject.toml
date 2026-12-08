@@ -1,10 +1,25 @@
 [project]
 name = "buildme"
 version = "0.1.0"
-description = "Governance tool for Claude Code reuse"
+description = "Governed reusable-asset automation for Claude Code: propose, review, then a human activates"
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+authors = [{ name = "BuildMe contributors" }]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Claude-Booster/BuildMe"
+Issues = "https://github.com/Claude-Booster/BuildMe/issues"
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff"]

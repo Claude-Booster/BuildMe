@@ -53,7 +53,7 @@ at ~/.claude-reuse/tmp/<name>.manifest.json, outside the payload:
 Run: `reusectl propose <manifest> <payload_dir>`
 
 Then tell the user: candidate id, what it is, why, conflicts checked, and
-"Review in a NEW session: claude --agent reuse-reviewer. The human then runs
+"Review in a NEW session: claude --agent reuse-reviewer --model <most capable model>. The human then runs
 reusectl approve and promote." Do not review, approve, or promote.
 
 ## Argument rules

@@ -47,6 +47,13 @@ def test_markdown_relative_links_resolve():
             assert (md.parent / path).exists(), f"{md.name}: broken link {target}"
 
 
+def test_approve_syntax_matches_real_cli():
+    for md in (ROOT / "README.md", ROOT / "docs" / "runbook.md"):
+        text = md.read_text(encoding="utf-8")
+        assert 'approve <id> "<your name>"' not in text, md.name
+        assert "approve <id> --by" in text, md.name
+
+
 def test_readme_embeds_both_graphics():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "docs/img/lifecycle.svg" in readme

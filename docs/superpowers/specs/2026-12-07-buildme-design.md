@@ -1,6 +1,6 @@
 # BuildMe — Design (v1)
 
-Status: DRAFT, builder check done (Opus: approve-with-changes, applied); awaiting owner approval. Supersedes `Claude_Code_Reuse_Governance_TechSpec.md` v1.0 where they differ (that file stays as the initial document).
+Status: APPROVED by owner 2026-12-07 (Opus builder check applied); implemented in v1. Supersedes `Claude_Code_Reuse_Governance_TechSpec.md` v1.0 where they differ (that file stays as the initial document).
 Owner decisions: approach A (guard allowlist + hook-recorded attestation), writes to active asset dirs = **ask**, public repo under github.com/Claude-Booster.
 
 ## 1. Intent

@@ -28,7 +28,7 @@
     @keyframes tick3{0%,5%{opacity:0}6%,100%{opacity:1}}
     @keyframes denyflash{0%,60%{opacity:0}62%,66%{opacity:1}68%,100%{opacity:0}}
     @keyframes denyflash2{0%,40%{opacity:0}42%,46%{opacity:1}48%,100%{opacity:0}}
-    @keyframes g0{0%,100%{opacity:0}0%,12%{opacity:1}15%{opacity:0}}
+    @keyframes g0{0%,12%{opacity:1}15%,100%{opacity:0}}
     @keyframes g1{0%,17%{opacity:0}20%,32%{opacity:1}35%,100%{opacity:0}}
     @keyframes g2{0%,35%{opacity:0}38%,50%{opacity:1}53%,100%{opacity:0}}
     @keyframes g3{0%,53%{opacity:0}56%,70%{opacity:1}73%,100%{opacity:0}}

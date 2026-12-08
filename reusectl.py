@@ -48,7 +48,9 @@ def _parser() -> argparse.ArgumentParser:
     add("guard", "hook: PreToolUse guard (stdin JSON)")
     sp = sub.add_parser("status", help="show candidates", description="show candidates")
     sp.add_argument("id", nargs="?")
-    sp = sub.add_parser("inventory", help="list existing assets", description="list assets")
+    sp = sub.add_parser(
+        "inventory", help="list existing assets", description="list existing assets"
+    )
     sp.add_argument("workspace", nargs="?", default=None)
     add("propose", "stage a candidate", "manifest", "payload")
     add("review", "record an independent review", "id", "verdict")

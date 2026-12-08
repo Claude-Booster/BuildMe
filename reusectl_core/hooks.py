@@ -1,4 +1,8 @@
-"""Hook entry points: session, capture, stop, guard. Never raise; exit 0."""
+"""Hook entry points: session, capture, stop, guard.
+
+session, capture and stop never raise and exit 0. guard fails closed: on an internal error it
+emits a deny decision when the input mentions governance paths, otherwise it exits 2.
+"""
 
 from __future__ import annotations
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 270" role="img" aria-labelledby="t d">
   <title id="t">Candidate status machine</title>
-  <desc id="d">A candidate starts inactive. Review moves it to reviewed or needs-revision. Reviewed becomes approved with a human approval, approved becomes promoted with a human promotion, and promoted can be rolled back. Reject is possible from inactive, needs-revision, reviewed and approved.</desc>
+  <desc id="d">A candidate starts inactive. Review moves it to reviewed or needs-revision. Reviewed becomes approved with a human approval, approved becomes promoted with a human promotion, and promoted can be rolled back. Review can also reject it. Reject is possible from inactive, needs-revision, reviewed and approved.</desc>
   <style>
     .n{font:700 13px Georgia,'Times New Roman',serif;fill:#12232E}
     .e{font:11px ui-monospace,Consolas,'Courier New',monospace;fill:#3b4f5c}
