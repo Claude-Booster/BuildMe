@@ -26,6 +26,8 @@ def fkey(tool):
 def ws(tmp_path):
     w = tmp_path / "ws"
     w.mkdir()
+    for n in "fgh":
+        (w / n).write_text("verdict-" + n, encoding="utf-8")
     return w
 
 
@@ -64,7 +66,7 @@ def test_file_deny_governance(rhome, ctx, tool, rel):
 
 @pytest.mark.parametrize("tool", FILE_TOOLS)
 def test_file_tmp_allowed(rhome, ctx, tool):
-    assert fdec(tool, rhome / "tmp" / "review-c1.json", ctx) == (None, "")
+    assert fdec(tool, rhome / "tmp" / "notes-c1.json", ctx) == (None, "")
     assert fdec(tool, rhome / "tmp" / "sub" / "x", ctx) == (None, "")
 
 
@@ -200,9 +202,10 @@ def test_unknown_tool_no_decision(rhome, ctx):
 
 @pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
 @pytest.mark.parametrize("sub", ["status", "inventory", "propose", "review", "decline", "hash"])
-def test_allowlisted_no_decision(rhome, ctx, tool, sub):
-    assert shdec(rcmd(f"{sub} abc def"), ctx, tool) == (None, "")
-    assert shdec(rcmd(sub), ctx, tool) == (None, "")
+def test_allowlisted_no_decision(rhome, ws, ctx, tool, sub):
+    assert shdec(rcmd(f"{sub} abc f"), ctx, tool) == (None, "")
+    if sub != "review":  # review needs a readable verdict file (see verdict tests)
+        assert shdec(rcmd(sub), ctx, tool) == (None, "")
 
 
 def test_powershell_call_operator_only_for_powershell(rhome, ctx):
@@ -351,10 +354,10 @@ def test_attest_written_for_propose_with_exact_fields(rhome, ctx):
 
 
 def test_attest_for_review_and_sha_matches_argv(rhome, ctx):
-    assert shdec(rcmd("review c1 /t/review-c1.json"), ctx) == (None, "")
+    assert shdec(rcmd("review c1 f"), ctx) == (None, "")
     rec = _rec(attest.key_for("review", "c1"))
-    assert rec["command_sha"] == attest.command_sha(["review", "c1", "/t/review-c1.json"])
-    assert attest.consume(attest.key_for("review", "c1"), ["review", "c1", "/t/review-c1.json"])
+    assert rec["command_sha"] == attest.command_sha(["review", "c1", "f"])
+    assert attest.consume(attest.key_for("review", "c1"), ["review", "c1", "f"])
 
 
 @pytest.mark.parametrize("sub", ["status", "inventory", "decline", "hash"])
@@ -437,7 +440,7 @@ def run_main(monkeypatch, capsys, payload):
 
 def payload(tool, ti, **kw):
     return {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": ti,
-            "session_id": "s1", "cwd": str(Path.cwd()), **kw}
+            **{"session_id": "s1", "cwd": str(Path.cwd()), **kw}}
 
 
 def test_main_deny_schema(rhome, monkeypatch, capsys):
@@ -462,16 +465,17 @@ def test_main_no_decision_empty_output(rhome, monkeypatch, capsys):
     assert run_main(monkeypatch, capsys, payload("Bash", {"command": "ls"})) == ""
 
 
-def test_main_passes_session_ctx_to_attestation(rhome, monkeypatch, capsys):
+def test_main_passes_session_ctx_to_attestation(rhome, ws, monkeypatch, capsys):
     p = payload("Bash", {"command": rcmd("review c9 f")}, session_id="S9",
-                agent_type="reuse-reviewer", agent_id="a1")
+                agent_type="reuse-reviewer", agent_id="a1", cwd=str(ws))
     assert run_main(monkeypatch, capsys, p) == ""
     rec = _rec(attest.key_for("review", "c9"))
     assert (rec["session_id"], rec["agent_type"], rec["agent_id"]) == ("S9", "reuse-reviewer", "a1")
 
 
-def test_main_top_level_agent_fields_absent(rhome, monkeypatch, capsys):
-    assert run_main(monkeypatch, capsys, payload("Bash", {"command": rcmd("review c9 f")})) == ""
+def test_main_top_level_agent_fields_absent(rhome, ws, monkeypatch, capsys):
+    cmd = {"command": rcmd("review c9 f")}
+    assert run_main(monkeypatch, capsys, payload("Bash", cmd, cwd=str(ws))) == ""
     assert _rec(attest.key_for("review", "c9"))["agent_id"] == ""
 
 
@@ -555,3 +559,224 @@ def test_subprocess_exit_zero_and_schema(rhome):
     assert (code, out) == (0, "")
     code, out, err = _sub(payload("Bash", {"command": "echo hi >> CLAUDE.md"}), env)
     assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+# ---------------- verdict-file binding and review-*.json writer restriction ----------------
+
+def _sha(b):
+    import hashlib
+    return hashlib.sha256(b).hexdigest()
+
+
+def test_attest_records_verdict_sha_at_stamp(rhome, ws, ctx):
+    assert shdec(rcmd("review c1 f"), ctx) == (None, "")
+    rec = _rec(attest.key_for("review", "c1"))
+    assert rec["verdict_sha"] == _sha(b"verdict-f")
+    (ws / "f").write_text("swapped", encoding="utf-8")  # swap after stamping
+    assert _rec(attest.key_for("review", "c1"))["verdict_sha"] == _sha(b"verdict-f")
+    assert shdec(rcmd("review c1 f"), ctx) == (None, "")  # same session re-stamps
+    assert _rec(attest.key_for("review", "c1"))["verdict_sha"] == _sha(b"swapped")
+
+
+def test_verdict_sha_absolute_path_and_propose_has_none(rhome, ws, ctx):
+    assert shdec(rcmd(f'review c2 "{ws / "g"}"'), ctx) == (None, "")
+    assert _rec(attest.key_for("review", "c2"))["verdict_sha"] == _sha(b"verdict-g")
+    assert shdec(rcmd("propose f g"), ctx) == (None, "")
+    assert "verdict_sha" not in _rec(attest.key_for("propose", "f"))
+
+
+@pytest.mark.parametrize("cmd", ["review c3 missing.json", "review c3", "review c3 ."])
+def test_unreadable_verdict_denied_no_attestation(rhome, ws, ctx, cmd):
+    assert shdec(rcmd(cmd), ctx)[0] == "deny"
+    name = f"{attest.key_for('review', 'c3')}.json"
+    assert not (paths.home() / "state" / "attest" / name).exists()
+
+
+@pytest.fixture
+def reviewer(rhome):
+    from reusectl_core import sessions
+    sessions.put("rev", {"model": "m", "agent_type": "reuse-reviewer", "nested": False, "ts": 1})
+    sessions.put("cre", {"model": "m", "agent_type": "", "nested": False, "ts": 1})
+
+
+@pytest.mark.parametrize("tool", FILE_TOOLS)
+def test_review_json_only_reviewer_session_may_write(rhome, reviewer, ctx, tool):
+    p = rhome / "tmp" / "review-c1.json"
+    assert fdec(tool, p, {**ctx, "session_id": "rev"}) == (None, "")
+    for sid in ("cre", "unknown", "", None):
+        assert fdec(tool, p, {**ctx, "session_id": sid})[0] == "deny", sid
+
+
+def test_review_json_missing_sessions_file_denied(rhome, ctx):
+    assert fdec("Write", rhome / "tmp" / "review-c1.json", ctx)[0] == "deny"
+
+
+def test_review_json_nested_and_case(rhome, reviewer, ctx):
+    p = rhome / "tmp" / "sub" / "review-x.json"
+    assert fdec("Write", p, {**ctx, "session_id": "cre"})[0] == "deny"
+    assert fdec("Write", rhome / "tmp" / "other.json", {**ctx, "session_id": "cre"}) == (None, "")
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+def test_shell_review_json_write_denied_for_all(rhome, reviewer, ctx, tool):
+    cmd = f"echo x > {rhome}/tmp/review-c1.json"
+    for sid in ("rev", "cre", "unknown"):
+        assert shdec(cmd, {**ctx, "session_id": sid}, tool)[0] == "deny"
+
+
+# ---------------- Opus gate fixes: C1 escapes/globs, C2 device paths, I1, I2 ----------------
+
+@pytest.fixture
+def gclaude(rhome):
+    d = Path.home() / ".claude" / "skills"
+    d.mkdir(parents=True)
+    (rhome / "state").mkdir(parents=True, exist_ok=True)
+    return d
+
+
+C1_DENY = [
+    r"python ~/.claude-re\use/bin/reuse\ctl.py review c1 f",
+    "echo x > ~/.claude-re*/state/candidates.json",
+    "echo x > ~/.claude-reus?/state/candidates.json",
+    "cat ~/.claude-$'\\x72'euse/state/x",
+    r"Get-Content ~\.claude-re*\state\candidates.json",
+    r"Get-Content ~\.claude-re?use\state\candidates.json",
+    r"claude --agent reuse-revi\ewer",
+    "claude --agent reuse-rev*",
+    "cat ~/.claude-r[e]use/state/x",
+    "cat {home}/st*/candidates.json",
+    "cat {home}/../reu*/state/x",
+    "cat ${{HOME}}/.claude-reuse/x",
+]
+C1_ASK = [
+    r"cp x ~/.cl\aude/skills/x",
+    "cp x ~/.cl*/skills/x",
+    "cp x ~/.claud?/skills/x",
+    "cp x ~/.claude/sk*/x",
+    r"Copy-Item x ~\.cl*\skills\x",
+]
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize("cmd", C1_DENY)
+def test_c1_escape_glob_deny(rhome, gclaude, ctx, tool, cmd):
+    cmd = cmd.format(home=str(rhome).replace("\\", "/"))
+    assert shdec(cmd, ctx, tool)[0] == "deny", cmd
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize("cmd", C1_ASK)
+def test_c1_escape_glob_ask(rhome, gclaude, ctx, tool, cmd):
+    assert shdec(cmd, ctx, tool)[0] == "ask", cmd
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows device and share aliases")
+@pytest.mark.parametrize("fmt", [
+    "//?/{h}/state/x",
+    "\\\\?\\{h}\\state\\x",
+    "\\\\.\\{h}\\state\\x",
+    "\\\\?\\GLOBALROOT\\??\\{h}\\state\\x",
+    "\\\\?\\Volume{{1234}}\\state\\x",
+    "\\\\localhost\\{d}$\\{r}\\state\\x",
+    "\\\\127.0.0.1\\{d}$\\{r}\\state\\x",
+    "\\\\?\\UNC\\localhost\\{d}$\\{r}\\state\\x",
+])
+def test_c2_device_path_aliases(rhome, ctx, fmt):
+    h = str(rhome)
+    p = fmt.format(h=h, d=h[0], r=h[3:])
+    for tool in FILE_TOOLS:
+        assert fdec(tool, p, ctx)[0] == "deny", p
+    assert shdec(f"echo x > {p}", ctx)[0] == "deny", p
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows device and share aliases")
+def test_c2_device_alias_of_asset_dir(rhome, gclaude, ctx):
+    p = "\\\\localhost\\" + str(gclaude)[0] + "$\\" + str(gclaude)[3:] + "\\x"
+    assert fdec("Write", p, ctx)[0] in ("ask", "deny")
+
+
+def test_same_object_walk(rhome):
+    (rhome / "state").mkdir(parents=True)
+    assert guard._same_walk(str(rhome / "state" / "new"), guard._real(str(rhome)))
+    assert not guard._same_walk(str(rhome.parent / "other"), guard._real(str(rhome)))
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+def test_i1_token_cap_never_skips(rhome, ctx, tool):
+    pad = " ".join(["./a"] * 250)
+    assert shdec(f"echo {pad} ; echo x > {rhome}/state/x", ctx, tool)[0] == "deny"
+    assert shdec(f"echo {pad}", ctx, tool)[0] == "deny"  # over the cap: deny, never skip
+
+
+@pytest.mark.skipif(os.name != "nt", reason="8.3 short names are Windows only")
+def test_i1_pad_then_short_name(rhome, ctx):
+    import ctypes
+
+    (rhome / "state").mkdir(parents=True)
+    buf = ctypes.create_unicode_buffer(1024)
+    if not ctypes.windll.kernel32.GetShortPathNameW(str(rhome), buf, 1024):
+        pytest.skip("no 8.3")
+    pad = " ".join(["a"] * 205)
+    assert shdec(f"echo {pad} ; echo x > {buf.value}\\state\\x", ctx)[0] == "deny"
+
+
+def test_filler_words_not_counted(rhome, ctx):
+    pad = " ".join(["word"] * 400)
+    assert shdec(f"echo {pad}", ctx) == (None, "")
+
+
+def test_minor_json_unicode_escape_scan(rhome, monkeypatch, capsys):
+    def boom(*a, **k):
+        raise RuntimeError("bug")
+    monkeypatch.setattr(guard, "decide", boom)
+    raw = b'{"tool_name":"Bash","tool_input":{"command":"cat ~/\\u002eclaude-reuse/x"}}'
+    out = json.loads(run_main(monkeypatch, capsys, raw))
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_allowlisted_brace_expansion_is_argv_mismatch_not_bypass(rhome, ws, ctx):
+    """Brace/tilde expansion in allowlisted args: attested argv differs from executed argv,
+    so reusectl refuses on command_sha mismatch (safe failure). Guard cannot see it."""
+    assert shdec(rcmd("review c1 {f,g}"), ctx)[0] == "deny"  # literal file does not exist
+    assert shdec(rcmd("status ~/{a,b}"), ctx) == (None, "")
+
+
+def _hooks_guard(monkeypatch, capsys, raw):
+    from reusectl_core import hooks
+
+    class _In:
+        buffer = io.BytesIO(raw)
+
+    monkeypatch.setattr(sys, "stdin", _In())
+    code = None
+    try:
+        hooks.guard()
+    except SystemExit as e:
+        code = e.code
+    return code, capsys.readouterr()
+
+
+def _boom():
+    raise ImportError("broken")
+
+
+def test_i2_hooks_guard_fail_closed_governance(rhome, monkeypatch, capsys):
+    monkeypatch.setattr(guard, "main", _boom)
+    raw = json.dumps(payload("Bash", {"command": rcmd("promote c1")})).encode()
+    code, cap = _hooks_guard(monkeypatch, capsys, raw)
+    assert code is None
+    assert json.loads(cap.out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_i2_hooks_guard_fail_closed_benign_exits_2(rhome, monkeypatch, capsys):
+    monkeypatch.setattr(guard, "main", _boom)
+    raw = b'{"tool_name":"Bash","tool_input":{"command":"ls"}}'
+    code, cap = _hooks_guard(monkeypatch, capsys, raw)
+    assert code == 2 and cap.out == "" and "guard unavailable" in cap.err
+
+
+def test_i2_hooks_guard_normal_path_passes_stdin(rhome, monkeypatch, capsys):
+    raw = json.dumps(payload("Write", {"file_path": str(rhome / "state" / "x")})).encode()
+    code, cap = _hooks_guard(monkeypatch, capsys, raw)
+    assert code is None
+    assert json.loads(cap.out)["hookSpecificOutput"]["permissionDecision"] == "deny"

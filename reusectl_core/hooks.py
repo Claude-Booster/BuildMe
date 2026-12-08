@@ -1,6 +1,7 @@
 """Hook entry points: session, capture, stop, guard. Never raise; exit 0."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -61,7 +62,28 @@ def stop() -> None:
 
 
 def guard() -> None:
-    """PreToolUse: delegate to the guard module (imported lazily)."""
-    from . import guard as _guard
+    """PreToolUse: delegate to the guard module; fail closed if it cannot run."""
+    raw = b""
+    try:
+        raw = sys.stdin.buffer.read()
 
-    _guard.main()
+        class _Replay:
+            buffer = io.BytesIO(raw)
+
+        sys.stdin = _Replay()  # type: ignore[assignment]
+        from . import guard as _guard
+
+        _guard.main()
+    except Exception as exc:  # noqa: BLE001
+        text = raw.decode("utf-8", "replace").lower().replace("\\", "/")
+        keys = ("reusect", "claude-re", "reuse_home", ".claude", "claude.md", "settings")
+        if any(k in text for k in keys):
+            out = {"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": f"guard unavailable ({type(exc).__name__}); closed",
+            }}
+            sys.stdout.write(json.dumps(out))
+            sys.stdout.flush()
+        else:
+            sys.stderr.write(f"guard unavailable ({type(exc).__name__})\n")
+            sys.exit(2)

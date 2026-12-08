@@ -5,13 +5,17 @@ model (design section 3), not a sandbox against a hostile local process.
 """
 from __future__ import annotations
 
+import fnmatch
+import glob
+import hashlib
 import json
 import os
 import re
+import socket
 import sys
 from pathlib import Path
 
-from . import attest, paths
+from . import attest, paths, sessions
 
 FILE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path",
               "NotebookEdit": "notebook_path"}
@@ -21,7 +25,7 @@ ASK_SUBDIRS = ("skills", "agents", "rules", "commands")
 ASK_NAMES = {"claude.md", "claude.local.md", "settings.json", "settings.local.json"}
 # Argument characters that could chain, substitute, redirect or break lines are excluded.
 _ARG = r"[^;&|`$<>()\x00-\x1f\x7f\x85  ]*"
-_MENTION_RE = re.compile(r"reusectl|claude-reuse|reuse_home")
+_MENTION_RE = re.compile(r"reusect|claude-re|reuse_home")
 _ASK_RE = re.compile(
     r"claude\.(local\.)?md|settings(\.local)?\.json"
     r"|(?<![\w-])\.claude(?![\w-])"
@@ -29,12 +33,37 @@ _ASK_RE = re.compile(
 _CLAUDE_RE = re.compile(r"(?<![\w-])claude(?:\.exe|\.cmd)?(?![\w-])")
 _TOKEN_RE = re.compile(r"[^\s\"'`;&|<>()=,]+")
 MAX_TOKENS = 200
+GLOB_CHARS = "*?["
+_LOOPBACK = {"localhost", "127.0.0.1", "::1", "[::1]", ".", "?"}
+
+
+class _DevicePath(ValueError):
+    """Path uses a Windows device/alias namespace that cannot be reasoned about."""
 
 
 def _norm_text(s: str) -> str:
     """Lowercase, forward slashes, quoting/escaping characters removed (defeats r""eusectl)."""
     s = s.lower().replace("\\", "/")
     return re.sub(r"[\"'`^]", "", s)
+
+
+def _ansi_decode(s: str) -> str:
+    """Decode $'\x72'-style escapes so obfuscated names become visible."""
+    s = re.sub(r"\\x([0-9a-fA-F]{1,2})", lambda m: chr(int(m.group(1), 16)), s)
+    s = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), s)
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def _forms(s: str) -> list[str]:
+    """Several normalisations: backslashes as slashes, backslashes deleted, globs removed."""
+    out: list[str] = []
+    for x in dict.fromkeys((s, _ansi_decode(s))):
+        low = x.lower()
+        out.append(_norm_text(x))
+        f2 = re.sub(r"[\"'`^\\${}]", "", low)
+        out.append(f2)
+        out.append(re.sub(r"[*?\[\]]", "", f2))
+    return out
 
 
 def _canon(p: str) -> str:
@@ -56,10 +85,39 @@ def _real(p: str) -> Path:
     return Path(os.path.normcase(os.path.realpath(p)))
 
 
+def _own_hosts() -> set[str]:
+    hosts = set(_LOOPBACK)
+    try:
+        hosts.add(socket.gethostname().lower())
+    except OSError:
+        pass
+    return hosts
+
+
 def _abs(p: str, cwd: str) -> str:
+    """Absolute path; strips Windows device prefixes, maps local admin shares to drives."""
     p = os.path.expanduser(p)
-    if p.startswith("\\\\?\\"):
-        p = p[4:]
+    if os.name == "nt":
+        p = p.replace("/", "\\")
+        for _ in range(4):
+            low = p.lower()
+            if low.startswith(("\\\\?\\unc\\", "\\\\.\\unc\\")):
+                p = "\\\\" + p[8:]
+            elif low.startswith(("\\\\?\\", "\\\\.\\", "\\??\\")):
+                p = p[4:]
+            else:
+                break
+        low = p.lower()
+        if (low.startswith(("globalroot", "volume{", "harddiskvolume"))
+                or "\\globalroot" in low or "volume{" in low or low.startswith("\\device")):
+            raise _DevicePath(p)
+        if p.startswith("\\\\"):
+            parts = p[2:].split("\\", 2)
+            if len(parts) >= 2 and re.fullmatch(r"[A-Za-z]\$", parts[1]):
+                if parts[0].lower() in _own_hosts():
+                    p = parts[1][0] + ":\\" + (parts[2] if len(parts) > 2 else "")
+                else:
+                    raise _DevicePath(p)
     if not os.path.isabs(p):
         p = os.path.join(cwd or os.getcwd(), p)
     return p
@@ -78,9 +136,53 @@ def _under(p: Path, root: Path) -> bool:
     return p == root or p.is_relative_to(root)
 
 
-def _home_rel(p: Path) -> tuple[str, ...] | None:
-    root = _real(str(paths.home()))
-    return p.relative_to(root).parts if _under(p, root) else None
+def _same_walk(a: str, root: Path) -> bool:
+    """True when any existing ancestor of `a` is the same filesystem object as `root`."""
+    try:
+        if not os.path.exists(root):
+            return False
+        cur = os.path.abspath(a)
+        for _ in range(64):
+            if os.path.exists(cur) and os.path.samefile(cur, root):
+                return True
+            nxt = os.path.dirname(cur)
+            if nxt == cur:
+                return False
+            cur = nxt
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _hits(p: str, cwd: str, root: Path) -> bool:
+    """Path (any alias spelling) lies in or is root; may raise _DevicePath."""
+    if any(_under(v, root) for v in _variants(p, cwd)):
+        return True
+    return _same_walk(_abs(p, cwd), root)
+
+
+def _tmp_exempt(v: Path) -> bool:
+    rel = v.relative_to(_real(str(paths.home()))).parts
+    return len(rel) > 1 and rel[0] == "tmp"
+
+
+def _ask_roots(cwd: str) -> list[Path]:
+    ghome = _real(str(Path.home() / ".claude"))
+    roots = [ghome / d for d in ASK_SUBDIRS]
+    if cwd:
+        roots.append(_real(os.path.join(cwd, ".claude")))
+    return roots
+
+
+def _is_reviewer(ctx: dict) -> bool:
+    sid = ctx.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return False
+    try:
+        rec = sessions.get(sid)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(rec) and rec.get("agent_type") == "reuse-reviewer"
 
 
 def _file_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
@@ -89,40 +191,89 @@ def _file_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
         return "deny", f"malformed tool_input: {key}"
     cwd = ctx.get("cwd") if isinstance(ctx.get("cwd"), str) else ""
-    vs = _variants(raw, cwd)
-    for v in vs:
-        rel = _home_rel(v)
-        if rel is not None and not (len(rel) > 1 and rel[0] == "tmp"):
+    home = _real(str(paths.home()))
+    try:
+        vs = _variants(raw, cwd)
+        inside = [v for v in vs if _under(v, home)]
+        if (inside and not all(_tmp_exempt(v) for v in inside)) or (
+                not inside and _same_walk(_abs(raw, cwd), home)):
             return "deny", "write to reuse governance state is not allowed (only tmp/)"
-    ghome = _real(str(Path.home() / ".claude"))
-    wsc = _real(os.path.join(cwd, ".claude")) if cwd else None
-    for v in vs:
-        if v.name in ASK_NAMES:
-            return "ask", f"write to protected file {v.name}"
-        if any(_under(v, ghome / d) for d in ASK_SUBDIRS):
+        is_verdict = any(fnmatch.fnmatchcase(v.name, "review-*.json") for v in inside)
+        if is_verdict and not _is_reviewer(ctx):
+            return "deny", "only the reuse-reviewer session may write review-*.json"
+        ghome = _real(str(Path.home() / ".claude"))
+        for v in vs:
+            if v.name in ASK_NAMES:
+                return "ask", f"write to protected file {v.name}"
+            if ".claude" in v.parts and not _under(v, ghome):
+                return "ask", "write to a .claude directory"
+        if any(_hits(raw, cwd, r) for r in _ask_roots(cwd)):
             return "ask", "write to an active asset directory"
-        if wsc is not None and _under(v, wsc):
-            return "ask", "write to workspace .claude"
-        if ".claude" in v.parts and not _under(v, ghome):
-            return "ask", "write to a .claude directory"
+    except _DevicePath:
+        return "deny", "device or alias path namespace is not allowed"
+    except (OSError, ValueError):
+        return "deny", "unresolvable path"
     return None, ""
 
 
-def _mentions_home_path(command: str, cwd: str) -> bool:
-    home_txt = _norm_text(str(paths.home()))
-    if home_txt and home_txt in _norm_text(command):
-        return True
+def _glob_decision(tok: str, cwd: str) -> str | None:
+    """Expand a wildcard token component-by-component; 'deny'/'ask' if it can reach governance."""
+    home = _real(str(paths.home()))
+    asks = _ask_roots(cwd)
+    try:
+        parts = Path(_abs(os.path.expandvars(tok), cwd)).parts
+    except (OSError, ValueError, _DevicePath):
+        return "deny"
+    result = None
+    for k in range(1, min(len(parts), 16) + 1):
+        prefix = os.path.join(*parts[:k])
+        if any(c in prefix for c in GLOB_CHARS):
+            try:
+                ms = glob.glob(prefix)[:50]
+            except (OSError, ValueError):
+                continue
+        else:
+            ms = [prefix]
+        for m in ms:
+            cand = Path(os.path.normcase(str(_real(m).joinpath(*parts[k:]))))
+            if _under(cand, home):
+                return "deny"
+            if any(_under(cand, r) for r in asks):
+                result = "ask"
+    return result
+
+
+def _path_scan(command: str, cwd: str) -> str | None:
+    """'deny' if a token reaches REUSE_HOME (or is unanalysable), 'ask' for glob->asset dirs."""
     root = _real(str(paths.home()))
-    for i, tok in enumerate(_TOKEN_RE.findall(command)):
-        if i >= MAX_TOKENS:
-            break
-        if not any(c in tok for c in "/\\~") and ".." not in tok:
+    seen = 0
+    verdict = None
+    for tok in _TOKEN_RE.findall(command):
+        has_glob = any(c in tok for c in GLOB_CHARS)
+        if not (has_glob or any(c in tok for c in "/\\~") or ".." in tok):
             continue
+        seen += 1
+        if seen > MAX_TOKENS:
+            return "deny"
         try:
-            vs = _variants(tok, cwd)
+            for cand in dict.fromkeys((tok, os.path.expandvars(tok))):
+                if _hits(cand, cwd, root):
+                    return "deny"
+        except _DevicePath:
+            return "deny"
         except (OSError, ValueError):
             continue
-        if any(_under(v, root) for v in vs):
+        if has_glob:
+            g = _glob_decision(tok, cwd)
+            if g == "deny":
+                return "deny"
+            verdict = verdict or g
+    return verdict
+
+
+def _mentions_home_text(forms: list[str]) -> bool:
+    for h in _forms(str(paths.home())):
+        if h and any(h in f for f in forms):
             return True
     return False
 
@@ -141,16 +292,18 @@ def _shell_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
     if not isinstance(cmd, str) or not cmd.strip() or "\x00" in cmd:
         return "deny", "malformed tool_input: command"
     cwd = ctx.get("cwd") if isinstance(ctx.get("cwd"), str) else ""
-    t = _norm_text(cmd)
-    if _CLAUDE_RE.search(t) and "reuse-reviewer" in t:
+    forms = _forms(cmd)
+    if any(_CLAUDE_RE.search(f) and "reuse-rev" in f for f in forms):
         return "deny", "launching the reuse-reviewer via a shell is not allowed"
-    if _MENTION_RE.search(t) or _mentions_home_path(cmd, cwd):
+    scan = _path_scan(cmd, cwd)
+    if (any(_MENTION_RE.search(f) for f in forms) or _mentions_home_text(forms)
+            or scan == "deny"):
         rx = _allow_re(tool)
         m = rx.fullmatch(cmd) if rx else None
         if m is None:
             return "deny", "command touches reusectl or its state outside the allowlist"
         return _allowed_reusectl(m.group("sub"), cmd, ctx)
-    if _ASK_RE.search(t):
+    if scan == "ask" or any(_ASK_RE.search(f) for f in forms):
         return "ask", "command mentions an active asset or settings path"
     return None, ""
 
@@ -165,6 +318,16 @@ def _allowed_reusectl(sub: str, cmd: str, ctx: dict) -> tuple[str | None, str]:
     if not argv or argv[0] != sub:
         return "deny", "unparsable reusectl command"
     key = attest.key_for(sub, argv[1] if len(argv) > 1 else "")
+    verdict_sha = None
+    if sub == "review":
+        if len(argv) < 3:
+            return "deny", "review needs a verdict file"
+        cwd = ctx.get("cwd") if isinstance(ctx.get("cwd"), str) else ""
+        try:
+            with open(_abs(argv[2], cwd), "rb") as f:
+                verdict_sha = hashlib.sha256(f.read()).hexdigest()
+        except (OSError, ValueError, _DevicePath):
+            return "deny", "verdict file unreadable"
     sid = ctx.get("session_id") if isinstance(ctx.get("session_id"), str) else ""
     existing = attest.peek_fresh(key)
     if existing is not None and existing.get("session_id") != sid:
@@ -175,6 +338,8 @@ def _allowed_reusectl(sub: str, cmd: str, ctx: dict) -> tuple[str | None, str]:
         "agent_id": ctx.get("agent_id") if isinstance(ctx.get("agent_id"), str) else "",
         "command_sha": attest.command_sha(argv),
     }
+    if verdict_sha is not None:
+        rec["verdict_sha"] = verdict_sha
     try:
         attest.write(key, rec)
     except OSError:
@@ -195,16 +360,11 @@ def decide(tool: str, tool_input, ctx: dict) -> tuple[str | None, str]:
 
 
 def _mentions_governance(text: str) -> bool:
-    t = _norm_text(text)
+    fs = _forms(text)
     # JSON escaping doubles backslashes; fold them so Windows paths still match.
-    t = t.replace("//", "/")
-    try:
-        home_txt = _norm_text(str(paths.home())).replace("//", "/")
-    except Exception:
-        home_txt = ""
-    return bool(
-        _MENTION_RE.search(t) or _ASK_RE.search(t) or (home_txt and home_txt in t)
-    )
+    fs += [f.replace("//", "/") for f in fs]
+    return (any(_MENTION_RE.search(f) or _ASK_RE.search(f) for f in fs)
+            or _mentions_home_text(fs))
 
 
 def _emit(decision: str, reason: str) -> None:
@@ -220,9 +380,10 @@ def _emit(decision: str, reason: str) -> None:
 def main() -> None:
     """Hook entry: read JSON from stdin, print a decision (or nothing); never raises."""
     raw = ""
+    parsed = None
     try:
         raw = sys.stdin.buffer.read().decode("utf-8", "replace")
-        data = json.loads(raw.lstrip("﻿"))
+        data = parsed = json.loads(raw.lstrip("﻿"))
         if not isinstance(data, dict):
             raise ValueError("payload is not an object")
         tool = data.get("tool_name")
@@ -232,6 +393,8 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001 - fail closed when governance is involved
         try:
             gov = _mentions_governance(raw)
+            if not gov and parsed is not None:
+                gov = _mentions_governance(json.dumps(parsed, ensure_ascii=False))
         except Exception:  # noqa: BLE001
             gov = True
         if gov:
