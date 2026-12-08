@@ -5,14 +5,16 @@ so that `from reusectl_core import ledger_api` keeps working unchanged.
 """
 from __future__ import annotations
 
+from . import ledger
+
 
 def get_cluster(cid: str) -> dict | None:
-    raise NotImplementedError
+    return ledger.get_cluster(cid)
 
 
 def set_cluster_state(cid: str, state: str, cooldown: bool = False) -> None:
-    raise NotImplementedError
+    ledger.set_cluster_state(cid, state, cooldown)
 
 
 def workspaces(cid: str) -> set[str]:
-    raise NotImplementedError
+    return ledger.workspaces(cid)
