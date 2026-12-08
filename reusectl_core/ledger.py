@@ -1,12 +1,19 @@
-"""Cluster ledger: counts repeated tasks and emits the reuse signal."""
+"""Cluster ledger: counts repeated tasks and emits the reuse signal.
+
+Retention: a captured prompt with no Stop is forgotten after PENDING_TTL (1 day). A cluster
+idle for 90 days is pruned (unless signaled/candidate), so the same task recurring later
+starts a fresh cluster and can signal again. Read failures (OSError) propagate and skip the
+turn; only unparsable or wrongly shaped files are quarantined.
+"""
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import time
 
 from . import audit, paths, tokens
-from .io import hid, read_json, write_json
+from .io import hid, write_json
 from .lock import state_lock
 
 LEDGER = "state/ledger.json"
@@ -25,21 +32,53 @@ def _now() -> float:
     return time.time()
 
 
+def _valid_cluster(c) -> bool:
+    return (
+        isinstance(c, dict)
+        and c.get("state") in STATES
+        and isinstance(c.get("sig"), list)
+        and all(isinstance(x, str) for x in c["sig"])
+        and isinstance(c.get("count"), int)
+        and isinstance(c.get("events"), list)
+        and all(isinstance(e, dict) for e in c["events"])
+    )
+
+
+def _valid_pending(v) -> bool:
+    return (
+        isinstance(v, dict)
+        and isinstance(v.get("sig"), list)
+        and isinstance(v.get("ws", ""), str)
+        and isinstance(v.get("ts", 0), (int, float))
+    )
+
+
 def _load() -> dict:
-    """Read the ledger; a corrupt file is quarantined and counting continues fresh."""
+    """Read the ledger. OSError propagates (caller skips the turn, file untouched);
+    unparsable or wrongly shaped content is quarantined; bad entries are dropped."""
     p = paths.home() / LEDGER
-    if not p.exists():
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
         return {"clusters": {}, "pending": {}}
-    data = read_json(LEDGER, None)
-    if (
+    except ValueError:
+        data = None
+    if not (
         isinstance(data, dict)
         and isinstance(data.get("clusters"), dict)
         and isinstance(data.setdefault("pending", {}), dict)
     ):
-        return data
-    with contextlib.suppress(OSError):
-        p.replace(p.with_name(f"{p.name}.corrupt-{int(_now())}"))
-    return {"clusters": {}, "pending": {}}
+        with contextlib.suppress(OSError):
+            p.replace(p.with_name(f"{p.name}.corrupt-{int(_now())}"))
+        return {"clusters": {}, "pending": {}}
+    bad = [k for k, c in data["clusters"].items() if not _valid_cluster(c)]
+    for k in bad:
+        del data["clusters"][k]
+    data["pending"] = {k: v for k, v in data["pending"].items() if _valid_pending(v)}
+    if bad:
+        audit.append("ledger-drop", clusters=len(bad))
+    return data
 
 
 def _maintain(led: dict, now: float) -> None:
@@ -114,9 +153,16 @@ def _count(led: dict, pend: dict, now: float) -> str | None:
     )
 
 
+def _view() -> dict:
+    """Read-only maintained view (expiry/prune applied, nothing written)."""
+    led = _load()
+    _maintain(led, _now())
+    return led
+
+
 def get_cluster(cid: str) -> dict | None:
     with state_lock():
-        c = _load()["clusters"].get(cid)
+        c = _view()["clusters"].get(cid)
         return {**c, "id": cid} if c else None
 
 

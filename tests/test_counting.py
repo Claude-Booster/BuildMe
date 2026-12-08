@@ -181,8 +181,11 @@ def test_prune_idle_90_days(rhome, clock):
 
 def test_no_raw_prompt_stored(rhome, clock):
     occ("s1")
-    text = (rhome / "state" / "ledger.json").read_text(encoding="utf-8")
-    assert "billing" not in text and "invoice" not in text
+    sessions.put("s1", {"model": "m"})
+    audit.append("x", note="y")
+    for name in ("ledger.json", "sessions.json", "audit.jsonl"):
+        text = (rhome / "state" / name).read_text(encoding="utf-8")
+        assert "billing" not in text and "invoice" not in text
 
 
 # ---- signal lifecycle ----
@@ -244,6 +247,7 @@ def test_signaled_expires_after_7_days(rhome, clock):
     ledger.record_capture("q", "/w", tokens.signature(P2))
     ledger.record_stop("q")
     assert clusters()[cid]["state"] == "counting"
+    assert clusters()[cid]["cooldown_until"] > clock["now"]
 
 
 def test_no_resignal_after_done(rhome, clock):
@@ -299,6 +303,50 @@ def test_non_dict_ledger_quarantined(rhome, clock):
     assert list((rhome / "state").glob("ledger.json.corrupt-*"))
 
 
+def test_get_cluster_is_fresh_view_of_expiry(rhome, clock):
+    _signal(P1, "a")
+    cid = next(iter(clusters()))
+    clock["now"] += 8 * DAY
+    assert ledger_api.get_cluster(cid)["state"] == "counting"
+    assert clusters()[cid]["state"] == "signaled"  # read path does not write
+
+
+def test_load_oserror_does_not_quarantine(rhome, clock, monkeypatch):
+    occ("s1")
+    path = rhome / "state" / "ledger.json"
+    before = path.read_bytes()
+    real = open
+
+    def flaky(file, *a, **k):
+        if str(file).endswith("ledger.json"):
+            raise PermissionError("locked")
+        return real(file, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger, "open", flaky, raising=False)
+        with pytest.raises(PermissionError):
+            ledger.record_stop("s1")
+    assert path.read_bytes() == before
+    assert not list((rhome / "state").glob("ledger.json.corrupt-*"))
+
+
+def test_malformed_cluster_entries_dropped(rhome, clock):
+    occ("s1")
+    path = rhome / "state" / "ledger.json"
+    led = json.loads(path.read_text(encoding="utf-8"))
+    led["clusters"]["bad1"] = "oops"
+    led["clusters"]["bad2"] = {"state": "counting"}
+    led["clusters"]["bad3"] = {"state": "weird", "sig": ["a"], "count": 1, "events": []}
+    led["clusters"]["bad4"] = {"state": "counting", "sig": ["a"], "count": "x", "events": []}
+    led["pending"]["p"] = 5
+    path.write_text(json.dumps(led), encoding="utf-8")
+    occ("s2")
+    cs = clusters()
+    assert len(cs) == 1 and next(iter(cs.values()))["count"] == 2
+    ok, _ = audit.verify()
+    assert ok
+
+
 # ---- hooks ----
 def test_hook_capture_stop_flow(rhome, monkeypatch, capsys):
     for i in range(2):
@@ -318,7 +366,7 @@ def test_hook_capture_stop_flow(rhome, monkeypatch, capsys):
     [{}, {"prompt": P1}, {"session_id": "s"}, {"session_id": "", "prompt": P1},
      {"session_id": "s", "prompt": ""}, {"session_id": "s", "prompt": 5},
      {"session_id": 5, "prompt": P1}, {"session_id": "s", "prompt": "/help me please now"},
-     b"", b"not json", b"\xff\xfe\x00bad", b"[1]", b"null"],
+     b"", b"not json", b"\xef\xbb\xbf{}", b"\xff\xfe\x00bad", b"[1]", b"null"],
 )
 @pytest.mark.parametrize("fn", ["capture", "stop", "session"])
 def test_hooks_never_raise_on_bad_input(rhome, monkeypatch, capsys, fn, payload):
@@ -335,14 +383,19 @@ def test_hook_swallows_internal_errors(rhome, monkeypatch, capsys):
     def boom(*a, **k):
         raise RuntimeError("x")
 
-    monkeypatch.setattr(ledger, "record_stop", boom)
-    monkeypatch.setattr(ledger, "record_capture", boom)
-    assert run(monkeypatch, capsys, hooks.stop, {"session_id": "s"}) == ""
-    assert run(monkeypatch, capsys, hooks.capture, {"session_id": "s", "prompt": P1}) == ""
+    def timeout(*a, **k):
+        raise TimeoutError("lock")
+
+    for fn in (boom, timeout):
+        monkeypatch.setattr(ledger, "record_stop", fn)
+        monkeypatch.setattr(ledger, "record_capture", fn)
+        assert run(monkeypatch, capsys, hooks.stop, {"session_id": "s"}) == ""
+        cap = {"session_id": "s", "prompt": P1}
+        assert run(monkeypatch, capsys, hooks.capture, cap) == ""
 
 
 def test_session_hook_records_and_model_switch_updates(rhome, monkeypatch, capsys):
-    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "parent-session")
     run(monkeypatch, capsys, hooks.session,
         {"session_id": "s1", "hook_event_name": "SessionStart", "model": "m-a",
          "agent_type": "reuse-reviewer"})
@@ -355,9 +408,16 @@ def test_session_hook_records_and_model_switch_updates(rhome, monkeypatch, capsy
 
 
 def test_session_hook_not_nested_without_env(rhome, monkeypatch, capsys):
-    monkeypatch.delenv("CLAUDECODE", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setenv("CLAUDECODE", "1")  # set for every Claude process; must be ignored
     run(monkeypatch, capsys, hooks.session, {"session_id": "s2", "model": "m"})
     assert sessions.get("s2")["nested"] is False
+
+
+def test_session_hook_not_nested_when_env_equals_own_id(rhome, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s3")
+    run(monkeypatch, capsys, hooks.session, {"session_id": "s3", "model": "m"})
+    assert sessions.get("s3")["nested"] is False
 
 
 def test_guard_forwards_lazily(rhome, monkeypatch):

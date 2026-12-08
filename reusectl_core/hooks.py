@@ -16,17 +16,20 @@ def _str(payload: dict, key: str) -> str:
 
 
 def session() -> None:
-    """SessionStart / PostModelSwitch: record model, agent_type, nested flag."""
+    """SessionStart / PostModelSwitch: record model, agent_type, informational nested flag."""
     try:
         p = read_stdin_json()
         sid = _str(p, "session_id")
         if not sid:
             return
         prev = sessions.get(sid) or {}
+        # informational only (shown at approve, never a refusal gate): the session that
+        # launched this process differs from the hook's own session
+        parent = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
         sessions.put(sid, {
             "model": _str(p, "model") or _str(p, "to_model") or prev.get("model"),
             "agent_type": _str(p, "agent_type") or prev.get("agent_type"),
-            "nested": bool(os.environ.get("CLAUDECODE")),
+            "nested": bool(parent) and parent != sid,
             "ts": time.time(),
         })
     except Exception:
