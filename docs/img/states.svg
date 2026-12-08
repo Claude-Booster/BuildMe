@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 250" role="img" aria-labelledby="t">
+  <title id="t">Candidate status machine</title>
+  <style>
+    .n{font:700 13px Georgia,'Times New Roman',serif;fill:#12232E}
+    .e{font:11px ui-monospace,Consolas,'Courier New',monospace;fill:#3b4f5c}
+    .l{stroke:#12232E;stroke-width:1.5;fill:none;marker-end:url(#a)}
+    .h{stroke:#2E6F4E}
+  </style>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#12232E"/></marker></defs>
+  <rect width="860" height="250" fill="#E6ECF0"/>
+  <!-- top row: inactive -> reviewed -> approved -> promoted -->
+  <line class="l" x1="148" y1="70" x2="232" y2="70"/><text class="e" x="190" y="60" text-anchor="middle">review</text>
+  <line class="l" x1="358" y1="70" x2="452" y2="70"/><text class="e" x="405" y="60" text-anchor="middle">approve</text>
+  <line class="l h" x1="578" y1="70" x2="672" y2="70"/><text class="e" x="625" y="60" text-anchor="middle">promote</text>
+  <!-- promoted -> rolled-back -->
+  <line class="l" x1="730" y1="86" x2="730" y2="144"/><text class="e" x="738" y="120">rollback</text>
+  <!-- inactive -> needs-revision -->
+  <line class="l" x1="90" y1="86" x2="90" y2="144"/><text class="e" x="98" y="120">revise</text>
+  <!-- reviewed -> rejected, needs-revision -> rejected -->
+  <line class="l" x1="300" y1="86" x2="300" y2="144" style="stroke:#B3342B"/><text class="e" x="308" y="120">reject</text>
+  <line class="l" x1="148" y1="160" x2="232" y2="160" style="stroke:#B3342B"/><text class="e" x="190" y="180" text-anchor="middle">reject</text>
+  <!-- nodes -->
+  <rect x="32" y="54" width="116" height="32" rx="8" fill="#fff" stroke="#D9921F" stroke-width="2" stroke-dasharray="6 5"/><text class="n" x="90" y="75" text-anchor="middle">inactive</text>
+  <rect x="242" y="54" width="116" height="32" rx="8" fill="#fff" stroke="#12232E" stroke-width="2"/><text class="n" x="300" y="75" text-anchor="middle">reviewed</text>
+  <rect x="462" y="54" width="116" height="32" rx="8" fill="#fff" stroke="#12232E" stroke-width="2"/><text class="n" x="520" y="75" text-anchor="middle">approved</text>
+  <rect x="672" y="54" width="116" height="32" rx="8" fill="#fff" stroke="#2E6F4E" stroke-width="3"/><text class="n" x="730" y="75" text-anchor="middle">promoted</text>
+  <rect x="32" y="144" width="116" height="32" rx="8" fill="#fff" stroke="#12232E" stroke-width="2"/><text class="n" x="90" y="165" text-anchor="middle">needs-revision</text>
+  <rect x="242" y="144" width="116" height="32" rx="8" fill="#fff" stroke="#B3342B" stroke-width="2"/><text class="n" x="300" y="165" text-anchor="middle">rejected</text>
+  <rect x="672" y="144" width="116" height="32" rx="8" fill="#fff" stroke="#3b4f5c" stroke-width="2"/><text class="n" x="730" y="165" text-anchor="middle">rolled-back</text>
+  <text class="e" x="32" y="222">The model can only propose. Review needs an attested separate session; approve, promote and rollback need you.</text>
+</svg>
