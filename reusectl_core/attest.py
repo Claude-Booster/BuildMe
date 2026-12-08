@@ -12,6 +12,7 @@ from . import paths
 from .io import write_json
 
 TTL = 60
+REPLACE_RETRIES = 20
 
 
 class AttestError(Exception):
@@ -28,7 +29,11 @@ def command_sha(argv: list[str]) -> str:
 
 
 def argv_from_command(command: str) -> list[str]:
-    """Guard side: split a command (posix), dropping interpreter and launcher tokens."""
+    """Guard side: split a command (posix), dropping interpreter and launcher tokens.
+
+    Only safe on a command that already passed the guard's re.fullmatch allowlist;
+    it does not validate that the first two tokens are the interpreter and launcher.
+    """
     return shlex.split(command, posix=True)[2:]
 
 
@@ -57,15 +62,27 @@ def peek_fresh(key: str) -> dict | None:
 
 
 def consume(key: str, argv: list[str]) -> dict:
-    """Atomically move the attestation to used/ (single winner), then validate it."""
+    """Atomically move the attestation to used/ (single winner), then validate it.
+
+    Burning the attestation on TTL or sha failure is deliberate: fail closed, single use.
+    """
     src = paths.home() / _name(key)
     dst = paths.sub("state", "attest", "used") / f"{key}.{uuid.uuid4().hex}.json"
+    for attempt in range(REPLACE_RETRIES):
+        try:
+            os.replace(src, dst)
+            break
+        except PermissionError as e:
+            if attempt == REPLACE_RETRIES - 1:
+                raise AttestError("attestation locked") from e
+            time.sleep(0.02)
+        except OSError as e:
+            raise AttestError("no attestation (missing or already consumed)") from e
     try:
-        os.replace(src, dst)
-    except OSError as e:
-        raise AttestError("no attestation (missing or already consumed)") from e
-    with open(dst, encoding="utf-8") as f:
-        rec = json.load(f)
+        with open(dst, encoding="utf-8") as f:
+            rec = json.load(f)
+    except (OSError, ValueError) as e:
+        raise AttestError("attestation unreadable") from e
     if not isinstance(rec, dict) or not _fresh(rec):
         raise AttestError("attestation expired")
     if rec.get("command_sha") != command_sha(argv):

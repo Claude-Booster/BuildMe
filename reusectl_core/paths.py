@@ -37,5 +37,12 @@ def launcher() -> Path:
 
 
 def reusectl_cmd() -> str:
-    """Quoted interpreter + installed launcher; single source for guard/skills/installer."""
+    """Quoted interpreter + installed launcher; single source for guard/skills/installer.
+
+    Paths containing `"`, `$` or a backtick cannot be double-quoted safely in a shell
+    command, so they are rejected (ValueError) rather than escaped.
+    """
+    for p in (sys.executable, str(launcher())):
+        if any(c in p for c in '"$`'):
+            raise ValueError(f"unsupported character in path: {p}")
     return f'"{sys.executable}" "{launcher()}"'

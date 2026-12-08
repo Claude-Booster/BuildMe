@@ -53,7 +53,7 @@ def write_json(name: str, obj) -> None:
 def read_stdin_json() -> dict:
     """Hook stdin as bytes -> utf-8 -> dict. Never raises; {} on any bad input."""
     try:
-        data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))  # tolerate PowerShell BOM
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
@@ -66,7 +66,11 @@ def salt() -> bytes:
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
-            return path.read_bytes()
+            existing = path.read_bytes()
+            if len(existing) == 32:
+                return existing
+            # crash between create and write left a short file: regenerate under lock
+            fd = os.open(path, os.O_WRONLY | os.O_TRUNC, 0o600)
         value = os.urandom(32)
         with os.fdopen(fd, "wb") as f:
             f.write(value)

@@ -16,7 +16,9 @@ GENESIS = "0" * 64
 
 
 def _digest(prev: str, body: dict) -> str:
-    blob = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    blob = json.dumps(
+        body, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+    )
     return hashlib.sha256((prev + blob).encode("utf-8")).hexdigest()
 
 
@@ -38,17 +40,25 @@ def append(event: str, **kw) -> None:
                 prev = json.loads(lines[-1])["hash"]
             except (ValueError, KeyError, TypeError):
                 prev = GENESIS
-        body = {"ts": time.time(), "event": event, "data": kw}
+        # normalise through JSON so the hashed body equals what verify() re-reads
+        body = json.loads(
+            json.dumps({"ts": time.time(), "event": event, "data": kw}, default=str)
+        )
         rec = {**body, "prev": prev, "hash": _digest(prev, body)}
         with open(paths.home() / LOG, "a", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
             f.flush()
             os.fsync(f.fileno())
         write_json(HEAD, {"n": len(lines) + 1, "hash": rec["hash"]})
 
 
 def verify() -> tuple[bool, int]:
-    """(ok, record_count). Detects edits, deletions and tail truncation."""
+    """(ok, record_count). Detects edits, deletions and tail truncation.
+
+    Change detection only, not tamper-proof. A crash between the log append and the
+    audit.head update leaves head one record behind and verify reports False; this
+    window is accepted.
+    """
     with state_lock():
         lines = _lines()
         head = read_json(HEAD, None)

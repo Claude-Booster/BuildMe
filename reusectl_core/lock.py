@@ -9,18 +9,22 @@ import time
 from . import paths
 
 _local = threading.local()
+ACQUIRE_TIMEOUT = 30.0  # seconds (Windows spin lock only; flock blocks)
 
 
 def _acquire(fd: int) -> None:
     if os.name == "nt":
         import msvcrt
 
+        deadline = time.monotonic() + ACQUIRE_TIMEOUT
         while True:
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 return
             except OSError:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("state lock not acquired in time") from None
                 time.sleep(0.01)
     else:
         import fcntl

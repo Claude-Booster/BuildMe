@@ -84,7 +84,15 @@ def test_is_within_case_dotdot_symlink_8dot3(tmp_path):
     try:
         os.symlink(outside, link, target_is_directory=True)
     except (OSError, NotImplementedError):
-        return
+        if os.name != "nt":
+            pytest.skip("symlinks unavailable")
+        r = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+        )
+        if r.returncode != 0:
+            pytest.skip("cannot create symlink or junction")
     assert not paths.is_within(link, root)
 
 
@@ -325,3 +333,81 @@ def test_tree_hash_rejects_junction(tmp_path):
         pytest.skip("cannot create junction")
     with pytest.raises(ValueError):
         hashing.tree_hash(d)
+
+
+def test_salt_regenerated_when_short_file(rhome):
+    (rhome / "state").mkdir(parents=True)
+    (rhome / "state" / "salt").write_bytes(b"")
+    v = rio.salt()
+    assert len(v) == 32 and rio.salt() == v
+    (rhome / "state" / "salt").write_bytes(b"abc")
+    assert len(rio.salt()) == 32
+
+
+def test_attest_consume_corrupt_and_permissionerror(rhome, monkeypatch):
+    argv = ["hash", "c"]
+    key = attest.key_for("hash", "c")
+    d = rhome / "state" / "attest"
+    d.mkdir(parents=True)
+    (d / f"{key}.json").write_text("{nope", encoding="utf-8")
+    with pytest.raises(attest.AttestError):
+        attest.consume(key, argv)
+    real = os.replace
+    calls = {"n": 0}
+
+    def flaky(a, b):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise PermissionError("locked")
+        return real(a, b)
+
+    attest.write(key, {"command_sha": attest.command_sha(argv)})
+    monkeypatch.setattr(os, "replace", flaky)
+    attest.consume(key, argv)
+    assert calls["n"] >= 3
+
+
+def test_stdin_utf8_bom(monkeypatch):
+    _stdin(monkeypatch, b"\xef\xbb\xbf" + b'{"a": 1}')
+    assert rio.read_stdin_json() == {"a": 1}
+
+
+def test_audit_accepts_non_json_values(rhome):
+    audit.append("e", p=Path("x"), s={1, 2})
+    assert audit.verify() == (True, 1)
+
+
+def test_reusectl_cmd_rejects_shell_metachar_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("REUSE_HOME", str(tmp_path / "a$b"))
+    with pytest.raises(ValueError):
+        paths.reusectl_cmd()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="windows spin lock only")
+def test_lock_acquire_timeout_on_windows(rhome, monkeypatch):
+    from reusectl_core import lock
+
+    code = (
+        "import sys,time\n"
+        f"sys.path.insert(0, {SRC_ROOT!r})\n"
+        "from reusectl_core.lock import state_lock\n"
+        "with state_lock():\n"
+        "    print('held', flush=True)\n"
+        "    time.sleep(60)\n"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        env=os.environ.copy(),
+    )
+    try:
+        assert holder.stdout.readline().strip() == b"held"
+        monkeypatch.setattr(lock, "ACQUIRE_TIMEOUT", 0.3)
+        with pytest.raises(TimeoutError), state_lock():
+            pass
+    finally:
+        holder.kill()
+        holder.wait(10)
+        holder.stdout.close()
