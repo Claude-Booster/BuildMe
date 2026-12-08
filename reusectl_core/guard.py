@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import socket
 import sys
 import time
@@ -422,7 +423,7 @@ def _shell_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
         m = rx.fullmatch(cmd) if rx else None
         if m is None:
             return "deny", "command touches reusectl or its state outside the allowlist"
-        return _allowed_reusectl(m.group("sub"), cmd, ctx)
+        return _allowed_reusectl(m.group("sub"), cmd, m.start("sub"), ctx)
     scan = _path_scan(cmd, cwd)
     if scan == "deny":
         return "deny", "command reaches reuse state (or could not be analysed in budget)"
@@ -431,11 +432,11 @@ def _shell_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
     return None, ""
 
 
-def _allowed_reusectl(sub: str, cmd: str, ctx: dict) -> tuple[str | None, str]:
+def _allowed_reusectl(sub: str, cmd: str, start: int, ctx: dict) -> tuple[str | None, str]:
     if sub not in ("propose", "review"):
         return None, ""
     try:
-        argv = attest.argv_from_command(cmd)
+        argv = shlex.split(cmd[start:], posix=True)  # same argv reusectl sees
     except ValueError:
         return "deny", "unparsable reusectl command"
     if not argv or argv[0] != sub:

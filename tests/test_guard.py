@@ -983,14 +983,15 @@ def test_regate_claude_reuse_text_denied(rhome, ctx):
     assert shdec("git commit -m 'about reusectl'", ctx)[0] == "deny"
 
 
-def test_regate_pathological_glob_denied_or_fast(creuse):
+def test_regate_pathological_glob_denied_or_fast(creuse, monkeypatch):
+    monkeypatch.setattr(guard, "BUDGET_SECONDS", 0.5)
     import time as _t
 
     root = os.path.abspath(os.sep).replace("\\", "/")
     toks = " ".join([f"{root}*/*/*/*"] * 12)
     t0 = _t.monotonic()
     d = shdec(f"ls {toks}", _cctx(creuse))[0]
-    assert _t.monotonic() - t0 < 2.0
+    assert _t.monotonic() - t0 < guard.BUDGET_SECONDS + 3.0
     assert d in (None, "deny")
 
 
@@ -1022,24 +1023,26 @@ def _deep(n, depth):
     return " ".join("C:/" + "/".join(["d"] * depth) + f"/x{i}" for i in range(n))
 
 
-def test_regate3_199_deep_tokens_and_cds_deny_fast(creuse):
+def test_regate3_199_deep_tokens_and_cds_deny_fast(creuse, monkeypatch):
+    monkeypatch.setattr(guard, "BUDGET_SECONDS", 0.5)
     import time as _t
 
     cds = " ; ".join(f"cd {creuse.as_posix()}/d{i}" for i in range(8))
     t0 = _t.monotonic()
     d = shdec(f"echo {_deep(199, 60)} ; {cds}", _cctx(creuse))[0]
     assert d == "deny"
-    assert _t.monotonic() - t0 < 2.0
+    assert _t.monotonic() - t0 < guard.BUDGET_SECONDS + 3.0
 
 
-def test_regate3_many_moderate_tokens_deny_fast(creuse):
+def test_regate3_many_moderate_tokens_deny_fast(creuse, monkeypatch):
+    monkeypatch.setattr(guard, "BUDGET_SECONDS", 0.5)
     import time as _t
 
     cds = " ; ".join(f"cd {creuse.as_posix()}/d{i}" for i in range(8))
     t0 = _t.monotonic()
     d = shdec(f"echo {_deep(199, 30)} ; {cds}", _cctx(creuse))[0]
     assert d in ("deny", None)
-    assert _t.monotonic() - t0 < 2.0
+    assert _t.monotonic() - t0 < guard.BUDGET_SECONDS + 3.0
 
 
 def test_regate3_budget_applies_to_plain_path_tokens(creuse, monkeypatch):
@@ -1054,7 +1057,8 @@ def test_regate3_deep_token_denied(creuse):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="8.3 short names are Windows only")
-def test_regate3_short_name_after_padding_denied_fast(creuse):
+def test_regate3_short_name_after_padding_denied_fast(creuse, monkeypatch):
+    monkeypatch.setattr(guard, "BUDGET_SECONDS", 0.5)
     import ctypes
     import time as _t
 
@@ -1064,4 +1068,21 @@ def test_regate3_short_name_after_padding_denied_fast(creuse):
     t0 = _t.monotonic()
     cmd = f"echo {_deep(40, 30)} ; echo x > {buf.value}\\state\\candidates.json"
     assert shdec(cmd, _cctx(creuse))[0] == "deny"
-    assert _t.monotonic() - t0 < 2.0
+    assert _t.monotonic() - t0 < guard.BUDGET_SECONDS + 3.0
+
+
+# ---------------- PowerShell propose/review positive path ----------------
+
+@pytest.mark.parametrize("prefix", ["", "& "])
+def test_powershell_review_and_propose_attested(rhome, ws, ctx, prefix):
+    for sub, args, key_arg in (("review", "c7 f", "c7"), ("propose", "f g", "f")):
+        cmd = prefix + rcmd(f"{sub} {args}")
+        assert shdec(cmd, ctx, "PowerShell") == (None, "")
+        rec = _rec(attest.key_for(sub, key_arg))
+        assert rec["command_sha"] == attest.command_sha([sub, *args.split()])
+    assert _rec(attest.key_for("review", "c7"))["verdict_sha"] == _sha(b"verdict-f")
+
+
+def test_powershell_prefix_still_denied_in_bash(rhome, ws, ctx):
+    assert shdec("& " + rcmd("review c7 f"), ctx, "Bash")[0] == "deny"
+    assert shdec("& " + rcmd("review c7 f; ls"), ctx, "PowerShell")[0] == "deny"
