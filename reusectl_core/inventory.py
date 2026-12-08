@@ -1,4 +1,5 @@
 """Inventory of existing Claude Code assets (skills, agents, rules, commands, plugins)."""
+
 from __future__ import annotations
 
 import os
@@ -46,7 +47,9 @@ def _accept(kind: str, filename: str) -> bool:
     return Path(filename).suffix.lower() in EXTS
 
 
-def _scan(root: Path, kind: str, source: str, out: list, kinds_by_part: bool = False) -> None:
+def _scan(
+    root: Path, kind: str, source: str, out: list, cap: int | None, kinds_by_part: bool = False
+) -> None:
     """Walk `root`; with kinds_by_part (plugins) a file counts only under an asset dir."""
     if not root.is_dir():
         return
@@ -59,7 +62,7 @@ def _scan(root: Path, kind: str, source: str, out: list, kinds_by_part: bool = F
             if not k:
                 continue
         for fn in sorted(filenames):
-            if len(out) >= MAX_ITEMS:
+            if cap is not None and len(out) >= cap:
                 return
             if _accept(k, fn):
                 it = _item(Path(dirpath) / fn, k, source)
@@ -74,21 +77,24 @@ def _add_file(path: Path, source: str, out: list) -> None:
             out.append(it)
 
 
-def inventory(ws: str | os.PathLike | None) -> list[dict]:
-    """Existing assets visible from workspace `ws` plus global and plugin assets."""
+def inventory(ws: str | os.PathLike | None, limit: int | None = MAX_ITEMS) -> list[dict]:
+    """Existing assets visible from workspace `ws` plus global and plugin assets.
+
+    `limit=None` disables the item cap (needed for exhaustive collision checks).
+    """
     out: list[dict] = []
     claude = Path.home() / ".claude"
     _add_file(claude / "CLAUDE.md", "global", out)
     for d in ASSET_DIRS:
-        _scan(claude / d, d, "global", out)
-    _scan(claude / "plugins", "", "plugin", out, kinds_by_part=True)
+        _scan(claude / d, d, "global", out, limit)
+    _scan(claude / "plugins", "", "plugin", out, limit, kinds_by_part=True)
     if ws:
         w = Path(ws)
         _add_file(w / "CLAUDE.md", "workspace", out)
         _add_file(w / ".claude" / "CLAUDE.md", "workspace", out)
         for d in ASSET_DIRS:
-            _scan(w / ".claude" / d, d, "workspace", out)
-        _scan(w / "scripts" / "reuse", "script", "workspace", out)
+            _scan(w / ".claude" / d, d, "workspace", out, limit)
+        _scan(w / "scripts" / "reuse", "script", "workspace", out, limit)
     seen: set[str] = set()
     uniq = []
     for it in out:
@@ -96,3 +102,30 @@ def inventory(ws: str | os.PathLike | None) -> list[dict]:
             seen.add(it["path"])
             uniq.append(it)
     return sorted(uniq, key=lambda i: i["path"])
+
+
+def existing_names(ws: str | os.PathLike | None) -> set[str]:
+    """Casefolded names of every existing asset: uncapped scan plus raw directory entries.
+
+    Directory entries (not followed) catch symlinked or SKILL.md-less asset directories.
+    """
+    names: set[str] = set()
+    for it in inventory(ws, limit=None):
+        if it["kind"] == "claude-md":
+            continue
+        pth = Path(it["path"])
+        stem = pth.parent.name if pth.name.lower() == "skill.md" else pth.stem
+        names.update((it["name"].casefold(), stem.casefold()))
+    claude = Path.home() / ".claude"
+    dirs = [claude / d for d in ASSET_DIRS]
+    if ws:
+        w = Path(ws)
+        dirs += [w / ".claude" / d for d in ASSET_DIRS] + [w / "scripts" / "reuse"]
+    for d in dirs:
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        for e in entries:
+            names.update((e.casefold(), Path(e).stem.casefold()))
+    return names

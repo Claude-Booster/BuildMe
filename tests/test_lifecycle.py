@@ -1,6 +1,8 @@
 """Lifecycle state machine, integrity and independence tests (fake ledger_api)."""
+
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -17,7 +19,13 @@ FIX = Path(__file__).parent / "fixtures" / "candidates"
 REAL_REQUIRE_HUMAN = lifecycle.require_human
 REQUIRED = ["name", "type", "scope", "target", "workspace", "cluster", "rationale", "dedup_report"]
 STATUSES = [
-    "inactive", "reviewed", "needs-revision", "rejected", "approved", "promoted", "rolled-back",
+    "inactive",
+    "reviewed",
+    "needs-revision",
+    "rejected",
+    "approved",
+    "promoted",
+    "rolled-back",
 ]
 
 
@@ -65,33 +73,61 @@ class Env:
         return d
 
     def target_rel(self, name, type):
-        sub = {"skill": ".claude/skills", "agent": ".claude/agents", "rule": ".claude/rules",
-               "script": "scripts/reuse"}.get(type, ".claude/skills")
+        sub = {
+            "skill": ".claude/skills",
+            "agent": ".claude/agents",
+            "rule": ".claude/rules",
+            "script": "scripts/reuse",
+        }.get(type, ".claude/skills")
         return f"{sub}/{name}" + (".md" if type in ("agent", "rule") else "")
 
     def manifest(self, name="demo", type="skill", **over):
         m = {
-            "name": name, "type": type, "scope": "workspace",
-            "target": self.target_rel(name, type), "workspace": str(self.ws), "cluster": "c1",
-            "rationale": "because", "dedup_report": "nothing similar", "tests": "run it",
+            "name": name,
+            "type": type,
+            "scope": "workspace",
+            "target": self.target_rel(name, type),
+            "workspace": str(self.ws),
+            "cluster": "c1",
+            "rationale": "because",
+            "dedup_report": "nothing similar",
+            "tests": "run it",
         }
         m.update(over)
         return {k: v for k, v in m.items() if v is not None}
 
     def session(self, sid, agent_type="main", model="model-x", nested=False):
-        sessions.put(sid, {"model": model, "agent_type": agent_type, "nested": nested,
-                           "ts": time.time()})
+        sessions.put(
+            sid, {"model": model, "agent_type": agent_type, "nested": nested, "ts": time.time()}
+        )
 
-    def attest(self, argv, sid, agent_type="main", agent_id=None, sha_argv=None):
+    def attest(self, argv, sid, agent_type="main", agent_id=None, sha_argv=None, verdict_sha=None):
         key = lifecycle.attest_key(argv)
-        rec = {"session_id": sid, "agent_type": agent_type,
-               "command_sha": attest.command_sha(sha_argv or argv)}
+        rec = {
+            "session_id": sid,
+            "agent_type": agent_type,
+            "command_sha": attest.command_sha(sha_argv or argv),
+        }
         if agent_id:
             rec["agent_id"] = agent_id
+        if verdict_sha:
+            rec["verdict_sha"] = verdict_sha
         attest.write(key, rec)
 
-    def propose(self, name="demo", type="skill", sid="creator", manifest=None, payload=None,
-                with_attest=True, model="model-x", **over):
+    def vbytes(self, cid, v=None, **kw):
+        return json.dumps(v if v is not None else self.verdict(cid, **kw)).encode("utf-8")
+
+    def propose(
+        self,
+        name="demo",
+        type="skill",
+        sid="creator",
+        manifest=None,
+        payload=None,
+        with_attest=True,
+        model="model-x",
+        **over,
+    ):
         m = manifest if manifest is not None else self.manifest(name, type, **over)
         p = payload if payload is not None else self.payload(name, type)
         argv = ["propose", "m.json", str(p)]
@@ -101,21 +137,40 @@ class Env:
         return lifecycle.propose(m, p, argv=argv)
 
     def verdict(self, cid, verdict="approve-for-human", **over):
-        v = {"hash": lifecycle.hash_of(cid), "verdict": verdict,
-             "blocking": [], "non_blocking": ["nit"]}
+        v = {
+            "hash": lifecycle.hash_of(cid),
+            "verdict": verdict,
+            "blocking": [],
+            "non_blocking": ["nit"],
+        }
         v.update(over)
         return v
 
-    def review(self, cid, verdict="approve-for-human", sid="reviewer", agent_type="reuse-reviewer",
-               agent_id=None, model="opus-max", nested=False, v=None, with_attest=True,
-               with_session=True):
+    def review(
+        self,
+        cid,
+        verdict="approve-for-human",
+        sid="reviewer",
+        agent_type="reuse-reviewer",
+        agent_id=None,
+        model="opus-max",
+        nested=False,
+        v=None,
+        with_attest=True,
+        with_session=True,
+        raw=None,
+        vsha="auto",
+    ):
         argv = ["review", cid, "v.json"]
+        if raw is None:
+            raw = self.vbytes(cid, v) if v is not None else self.vbytes(cid, verdict=verdict)
+        if vsha == "auto":
+            vsha = hashlib.sha256(raw).hexdigest()
         if with_session:
             self.session(sid, agent_type=agent_type, model=model, nested=nested)
         if with_attest:
-            self.attest(argv, sid, agent_type=agent_type, agent_id=agent_id)
-        return lifecycle.review(cid, v if v is not None else self.verdict(cid, verdict),
-                                argv=argv)
+            self.attest(argv, sid, agent_type=agent_type, agent_id=agent_id, verdict_sha=vsha)
+        return lifecycle.review(cid, argv=argv, verdict_bytes=raw)
 
     def reviewed(self, **kw):
         cid = self.propose(**kw)
@@ -160,9 +215,19 @@ class Env:
         p = self.rhome / "state" / "candidates.json"
         p.parent.mkdir(parents=True, exist_ok=True)
         data = json.loads(p.read_text("utf-8")) if p.exists() else {}
-        data[cid] = {"id": cid, "status": status, "cluster": "c1", "name": "x", "type": "skill",
-                     "scope": "workspace", "workspace": str(self.ws), "target": "x",
-                     "manifest_hash": "0", "payload_hash": "0", "review_hash": None}
+        data[cid] = {
+            "id": cid,
+            "status": status,
+            "cluster": "c1",
+            "name": "x",
+            "type": "skill",
+            "scope": "workspace",
+            "workspace": str(self.ws),
+            "target": "x",
+            "manifest_hash": "0",
+            "payload_hash": "0",
+            "review_hash": None,
+        }
         p.write_text(json.dumps(data), "utf-8")
         return cid
 
@@ -224,8 +289,7 @@ def test_propose_ok_workspace(env, type):
 def test_propose_ok_global(env):
     m = env.manifest("gdemo", "skill", scope="global", target="~/.claude/skills/gdemo")
     cid = env.propose("gdemo", "skill", manifest=m)
-    assert env.rec(cid)["target"] == str(
-        Path(os.path.realpath(env.claude / "skills")) / "gdemo")
+    assert env.rec(cid)["target"] == str(Path(os.path.realpath(env.claude / "skills")) / "gdemo")
 
 
 def test_creator_session_stored(env):
@@ -250,8 +314,10 @@ def test_propose_empty_field(env, field):
         env.propose(manifest=m)
 
 
-@pytest.mark.parametrize("bad", [{"scope": "universe"}, {"type": "combo"}, {"type": "hook"},
-                                 {"scope": 3}, {"name": ["a"]}])
+@pytest.mark.parametrize(
+    "bad",
+    [{"scope": "universe"}, {"type": "combo"}, {"type": "hook"}, {"scope": 3}, {"name": ["a"]}],
+)
 def test_propose_bad_values(env, bad):
     with pytest.raises(LifecycleError):
         env.propose(manifest=env.manifest(**bad))
@@ -262,19 +328,22 @@ def test_propose_manifest_not_dict(env):
         env.propose(manifest=["x"])
 
 
-@pytest.mark.parametrize("target", [
-    ".claude/skills",            # the allowlist root itself
-    ".claude/skills/",
-    ".claude",
-    "scripts/reuse",
-    ".claude/skills/../agents/demo",
-    ".claude/skills/demo/../../../../x",
-    "../outside/.claude/skills/demo",
-    ".claude/skills/sub/demo",   # parent is not the allowlisted dir
-    ".claude/agents/demo",       # wrong dir for a skill
-    ".claude/skills/other",      # name mismatch
-    "",
-])
+@pytest.mark.parametrize(
+    "target",
+    [
+        ".claude/skills",  # the allowlist root itself
+        ".claude/skills/",
+        ".claude",
+        "scripts/reuse",
+        ".claude/skills/../agents/demo",
+        ".claude/skills/demo/../../../../x",
+        "../outside/.claude/skills/demo",
+        ".claude/skills/sub/demo",  # parent is not the allowlisted dir
+        ".claude/agents/demo",  # wrong dir for a skill
+        ".claude/skills/other",  # name mismatch
+        "",
+    ],
+)
 def test_propose_bad_target_relative(env, target):
     with pytest.raises(LifecycleError):
         env.propose(manifest=env.manifest(target=target))
@@ -301,10 +370,18 @@ def test_propose_script_global_refused(env):
         env.propose("demo", "script", scope="global", target="~/.claude/scripts/reuse/demo")
 
 
-@pytest.mark.parametrize("name", [
-    "reuse-reviewer", "Reuse-Reviewer", "REUSE-CANDIDATE", "reusectl", "ReuseCtl-helper",
-    "x-claude-reuse", "BuildMe",
-])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "reuse-reviewer",
+        "Reuse-Reviewer",
+        "REUSE-CANDIDATE",
+        "reusectl",
+        "ReuseCtl-helper",
+        "x-claude-reuse",
+        "BuildMe",
+    ],
+)
 def test_propose_protected_names(env, name):
     with pytest.raises(LifecycleError, match="protected"):
         env.propose(manifest=env.manifest(name, "skill"), payload=env.payload(name))
@@ -313,8 +390,10 @@ def test_propose_protected_names(env, name):
 @pytest.mark.parametrize("name", ["a/b", "a\\b", "..", "-lead", "has space", "a" * 80, "x."])
 def test_propose_bad_names(env, name):
     with pytest.raises(LifecycleError):
-        env.propose(manifest=env.manifest(name, "skill", target=f".claude/skills/{name}"),
-                    payload=env.payload("ok"))
+        env.propose(
+            manifest=env.manifest(name, "skill", target=f".claude/skills/{name}"),
+            payload=env.payload("ok"),
+        )
 
 
 def test_collision_global_skill(env):
@@ -328,8 +407,9 @@ def test_collision_cross_scope_agent_vs_skill(env):
     (env.ws / ".claude" / "agents").mkdir(parents=True)
     (env.ws / ".claude" / "agents" / "demo.md").write_text("x", "utf-8")
     with pytest.raises(LifecycleError, match="collision"):
-        env.propose("DEMO", "skill", manifest=env.manifest("DEMO", "skill"),
-                    payload=env.payload("DEMO"))
+        env.propose(
+            "DEMO", "skill", manifest=env.manifest("DEMO", "skill"), payload=env.payload("DEMO")
+        )
 
 
 def test_collision_plugin(env):
@@ -528,7 +608,8 @@ def test_propose_without_attestation_refused(env):
     with pytest.raises(LifecycleError, match="attest"):
         env.propose(with_attest=False)
     assert not (env.rhome / "state" / "candidates.json").exists() or not json.loads(
-        (env.rhome / "state" / "candidates.json").read_text("utf-8"))
+        (env.rhome / "state" / "candidates.json").read_text("utf-8")
+    )
 
 
 def test_propose_attestation_command_mismatch(env):
@@ -675,9 +756,16 @@ def test_review_session_not_recorded(env):
         env.review(cid, with_session=False)
 
 
-@pytest.mark.parametrize("bad", [
-    "maybe", "", None, "APPROVE-FOR-HUMAN", ["approve-for-human"],
-])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "maybe",
+        "",
+        None,
+        "APPROVE-FOR-HUMAN",
+        ["approve-for-human"],
+    ],
+)
 def test_review_bad_verdict(env, bad):
     cid = env.propose()
     with pytest.raises(LifecycleError, match="verdict"):
@@ -689,10 +777,21 @@ def test_review_bad_verdict(env, bad):
 def test_review_verdict_not_dict(env, v):
     cid = env.propose()
     argv = ["review", cid, "v.json"]
+    raw = json.dumps(v).encode("utf-8")
     env.session("reviewer", "reuse-reviewer")
-    env.attest(argv, "reviewer", "reuse-reviewer")
+    env.attest(argv, "reviewer", "reuse-reviewer", verdict_sha=hashlib.sha256(raw).hexdigest())
     with pytest.raises(LifecycleError, match="verdict"):
-        lifecycle.review(cid, v, argv=argv)
+        lifecycle.review(cid, argv=argv, verdict_bytes=raw)
+
+
+@pytest.mark.parametrize("raw", [b"", b"{not json", b"\xff\xfe\x00bad", None])
+def test_review_verdict_bytes_unparsable(env, raw):
+    cid = env.propose()
+    argv = ["review", cid, "v.json"]
+    env.session("reviewer", "reuse-reviewer")
+    env.attest(argv, "reviewer", "reuse-reviewer", verdict_sha="0" * 64)
+    with pytest.raises(LifecycleError, match="verdict"):
+        lifecycle.review(cid, argv=argv, verdict_bytes=raw)
 
 
 def test_review_blocking_not_list(env):
@@ -707,13 +806,13 @@ def test_review_attestation_replay_refused(env):
         env.review(cid, sid="creator")  # refused after the attestation was consumed
     argv = ["review", cid, "v.json"]
     with pytest.raises(LifecycleError, match="attest"):
-        lifecycle.review(cid, env.verdict(cid), argv=argv)
+        lifecycle.review(cid, argv=argv, verdict_bytes=env.vbytes(cid))
 
 
 def test_review_unknown_and_malformed_ids(env):
     for cid in ("20260101-abcdef", "../x", "", "a b"):
         with pytest.raises(LifecycleError):
-            lifecycle.review(cid, {}, argv=["review", cid or "x", "v"])
+            lifecycle.review(cid, argv=["review", cid or "x", "v"], verdict_bytes=b"{}")
 
 
 def test_review_command_sha_mismatch(env):
@@ -722,7 +821,7 @@ def test_review_command_sha_mismatch(env):
     argv = ["review", cid, "v.json"]
     env.attest(argv, "reviewer", "reuse-reviewer", sha_argv=["review", cid, "other.json"])
     with pytest.raises(LifecycleError, match="attest"):
-        lifecycle.review(cid, env.verdict(cid), argv=argv)
+        lifecycle.review(cid, argv=argv, verdict_bytes=env.vbytes(cid))
 
 
 # ------------------------------------------------------------------ approve
@@ -734,8 +833,19 @@ def test_approve_ok_and_output(env, capsys):
     rec = env.rec(cid)
     assert rec["status"] == "approved"
     assert rec["approval"]["by"] == "alice"
-    for s in ("creator", "reviewer", "opus-max", "creator-model", "reuse-reviewer", cid,
-              rec["payload_hash"], rec["target"], "SKILL.md", "nested", "False"):
+    for s in (
+        "creator",
+        "reviewer",
+        "opus-max",
+        "creator-model",
+        "reuse-reviewer",
+        cid,
+        rec["payload_hash"],
+        rec["target"],
+        "SKILL.md",
+        "nested",
+        "False",
+    ):
         assert s in out, s
     assert "UTC" in out or "Z" in out
 
@@ -764,9 +874,15 @@ def test_approve_empty_approver(env):
         lifecycle.approve(cid, "  ")
 
 
-@pytest.mark.parametrize("cmd,args", [
-    ("approve", ("x", "alice")), ("promote", ("x",)), ("rollback", ("x",)), ("reject", ("x", "r")),
-])
+@pytest.mark.parametrize(
+    "cmd,args",
+    [
+        ("approve", ("x", "alice")),
+        ("promote", ("x",)),
+        ("rollback", ("x",)),
+        ("reject", ("x", "r")),
+    ],
+)
 def test_human_commands_refuse_non_tty(env, monkeypatch, cmd, args):
     monkeypatch.setattr(lifecycle, "require_human", REAL_REQUIRE_HUMAN)
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
@@ -847,7 +963,7 @@ def test_promote_installs(env, type, capsys):
     assert hashing.tree_hash(t) == rec["payload_hash"] == rec["promoted_hash"]
     assert env.ledger.calls[-1] == ("c1", "done", False)
     assert not (env.rhome / "staging" / cid).exists()
-    assert not list(t.parent.glob(".tmp-*"))
+    assert not list(t.parent.parent.glob(".reuse-tmp-*"))
     assert str(t) in capsys.readouterr().out
 
 
@@ -912,10 +1028,15 @@ def test_promote_symlink_planted_after_approve(env):
     assert not (env.rhome / "staging" / cid).exists()
 
 
-@pytest.mark.parametrize("key,val", [
-    ("status", "approved"), ("target", ".claude/skills/evil"), ("name", "other"),
-    ("scope", "global"),
-])
+@pytest.mark.parametrize(
+    "key,val",
+    [
+        ("status", "approved"),
+        ("target", ".claude/skills/evil"),
+        ("name", "other"),
+        ("scope", "global"),
+    ],
+)
 def test_promote_manifest_tamper(env, key, val):
     cid = env.approved()
     say_id(env, cid)
@@ -1005,7 +1126,7 @@ def test_promote_target_created_between_check_and_install_dir(env, monkeypatch):
     assert not (t / "SKILL.md").exists()
     assert env.rec(cid)["status"] == "approved"
     assert not (env.rhome / "staging" / cid).exists()
-    assert not list(t.parent.glob(".tmp-*"))
+    assert not list(t.parent.parent.glob(".reuse-tmp-*"))
 
 
 def test_promote_target_created_between_check_and_install_file(env, monkeypatch):
@@ -1026,7 +1147,7 @@ def test_promote_target_created_between_check_and_install_file(env, monkeypatch)
     assert t.read_text("utf-8") == "mine"
     assert env.rec(cid)["status"] == "approved"
     assert not (env.rhome / "staging" / cid).exists()
-    assert not list(t.parent.glob(".tmp-*"))
+    assert not list(t.parent.parent.glob(".reuse-tmp-*"))
 
 
 def test_promote_failure_leaves_no_staging(env, monkeypatch):
@@ -1170,6 +1291,9 @@ def test_reject_from_allowed_states(env, stage):
     lifecycle.reject(cid, "not needed")
     rec = env.rec(cid)
     assert rec["status"] == "rejected" and rec["reject_reason"] == "not needed"
+    if stage == "needs-revision":  # already closed: cluster was reset when it was revised
+        assert env.ledger.calls[-1] == ("c1", "signaled", False)
+        return
     assert env.ledger.calls[-1] == ("c1", "counting", True)
     assert env.ledger.clusters["c1"]["cooldown_until"] > time.time()
 
@@ -1224,8 +1348,11 @@ def test_decline_refuses_unknown_cluster_and_open_candidate(env):
 # ------------------------------------------------------------------ state machine
 COMMANDS = ["review", "approve", "promote", "rollback", "reject"]
 LEGAL = {
-    "review": {"inactive"}, "approve": {"reviewed"}, "promote": {"approved"},
-    "rollback": {"promoted"}, "reject": {"inactive", "needs-revision", "reviewed", "approved"},
+    "review": {"inactive"},
+    "approve": {"reviewed"},
+    "promote": {"approved"},
+    "rollback": {"promoted"},
+    "reject": {"inactive", "needs-revision", "reviewed", "approved"},
 }
 
 
@@ -1233,8 +1360,9 @@ def _call(env, cmd, cid):
     if cmd == "review":
         argv = ["review", cid, "v.json"]
         env.session("reviewer", "reuse-reviewer")
-        env.attest(argv, "reviewer", "reuse-reviewer")
-        return lifecycle.review(cid, {"hash": "0", "verdict": "approve-for-human"}, argv=argv)
+        raw = b'{"hash": "0", "verdict": "approve-for-human"}'
+        env.attest(argv, "reviewer", "reuse-reviewer", verdict_sha=hashlib.sha256(raw).hexdigest())
+        return lifecycle.review(cid, argv=argv, verdict_bytes=raw)
     if cmd == "approve":
         return lifecycle.approve(cid, "alice")
     if cmd == "reject":
@@ -1259,9 +1387,10 @@ def test_review_illegal_state_does_not_burn_attestation(env):
     cid = env.inject("approved")
     argv = ["review", cid, "v.json"]
     env.session("reviewer", "reuse-reviewer")
-    env.attest(argv, "reviewer", "reuse-reviewer")
+    raw = b'{"hash": "0", "verdict": "reject"}'
+    env.attest(argv, "reviewer", "reuse-reviewer", verdict_sha=hashlib.sha256(raw).hexdigest())
     with pytest.raises(LifecycleError):
-        lifecycle.review(cid, {"hash": "0", "verdict": "reject"}, argv=argv)
+        lifecycle.review(cid, argv=argv, verdict_bytes=raw)
     assert attest.peek_fresh(lifecycle.attest_key(argv)) is not None
 
 
@@ -1329,7 +1458,8 @@ def test_status_corrupt_state_not_silently_reset(env):
 def test_inventory_scans_and_skips(env):
     (env.claude / "skills" / "a").mkdir(parents=True)
     (env.claude / "skills" / "a" / "SKILL.md").write_text(
-        "---\nname: alpha\ndescription: 'The alpha'\n---\n", "utf-8")
+        "---\nname: alpha\ndescription: 'The alpha'\n---\n", "utf-8"
+    )
     (env.claude / "skills" / "a" / "notes.md").write_text("not an asset", "utf-8")
     (env.claude / "agents").mkdir()
     (env.claude / "agents" / "bee.md").write_text("no frontmatter here", "utf-8")
@@ -1343,7 +1473,8 @@ def test_inventory_scans_and_skips(env):
     (plug / "pc.md").write_text("---\ndescription: plugin cmd\n---\n", "utf-8")
     (env.claude / "plugins" / "cache" / "m" / "p" / "1" / "logs").mkdir()
     (env.claude / "plugins" / "cache" / "m" / "p" / "1" / "logs" / "commands.md").write_text(
-        "x", "utf-8")
+        "x", "utf-8"
+    )
     (env.ws / ".claude" / "rules").mkdir(parents=True)
     (env.ws / ".claude" / "rules" / "r.md").write_text("rule text", "utf-8")
     (env.ws / "CLAUDE.md").write_text("ws rules", "utf-8")
@@ -1385,7 +1516,237 @@ def test_full_flow_audit_chain(env):
     lifecycle.rollback(cid)
     ok, n = audit.verify()
     assert ok and n >= 5
-    events = [json.loads(ln)["event"] for ln in
-              (env.rhome / "state" / "audit.jsonl").read_text("utf-8").splitlines()]
+    events = [
+        json.loads(ln)["event"]
+        for ln in (env.rhome / "state" / "audit.jsonl").read_text("utf-8").splitlines()
+    ]
     for e in ("proposed", "reviewed", "approved", "promoted", "rolled-back"):
         assert e in events
+
+
+# ------------------------------------------------------------------ I3: verdict binding
+def test_review_requires_verdict_sha(env):
+    cid = env.propose()
+    with pytest.raises(LifecycleError, match="verdict_sha"):
+        env.review(cid, vsha=None)
+    assert env.rec(cid)["status"] == "inactive"
+
+
+def test_review_verdict_swapped_after_attestation(env):
+    cid = env.propose()
+    good = env.vbytes(cid)
+    swapped = env.vbytes(cid, verdict="approve-for-human", non_blocking=["different"])
+    with pytest.raises(LifecycleError, match="changed"):
+        env.review(cid, raw=swapped, vsha=hashlib.sha256(good).hexdigest())
+    assert env.rec(cid)["status"] == "inactive"
+
+
+def test_review_verdict_sha_bound_into_review_hash(env):
+    cid = env.reviewed()
+    p = env.cdir(cid) / "review.json"
+    doc = json.loads(p.read_text("utf-8"))
+    assert doc["verdict_sha"] and len(doc["verdict_sha"]) == 64
+    doc["verdict_sha"] = "0" * 64
+    p.write_text(json.dumps(doc), "utf-8")
+    env.last_cid = cid
+    with pytest.raises(LifecycleError, match="review"):
+        lifecycle.approve(cid, "alice")
+
+
+def test_review_verdict_positional_bytes_also_accepted(env):
+    cid = env.propose()
+    raw = env.vbytes(cid)
+    argv = ["review", cid, "v.json"]
+    env.session("reviewer", "reuse-reviewer")
+    env.attest(argv, "reviewer", "reuse-reviewer", verdict_sha=hashlib.sha256(raw).hexdigest())
+    lifecycle.review(cid, raw, argv=argv)
+    assert env.rec(cid)["status"] == "reviewed"
+
+
+# ------------------------------------------------------------------ C1: links in the allowlist
+def mkjunction(target, linkpath):
+    target, linkpath = Path(target), Path(linkpath)
+    target.mkdir(parents=True, exist_ok=True)
+    linkpath.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(linkpath))
+        else:
+            os.symlink(target, linkpath, target_is_directory=True)
+    except (OSError, NotImplementedError, ImportError, AttributeError):
+        pytest.skip("cannot create link/junction")
+
+
+def test_junction_scripts_reuse_to_global_claude_refused(env):
+    mkjunction(env.claude, env.ws / "scripts" / "reuse")
+    m = env.manifest("commands", "script", target="scripts/reuse/commands")
+    with pytest.raises(LifecycleError, match="symlink|junction"):
+        env.propose(manifest=m, payload=env.payload("commands", "script"))
+    assert not (env.claude / "commands").exists()
+
+
+@pytest.mark.parametrize("type", ["skill", "agent", "rule"])
+def test_junction_ws_asset_dir_refused(env, type):
+    sub = {"skill": "skills", "agent": "agents", "rule": "rules"}[type]
+    mkjunction(env.tmp / "elsewhere", env.ws / ".claude" / sub)
+    with pytest.raises(LifecycleError, match="symlink|junction"):
+        env.propose("demo", type)
+    assert not list((env.tmp / "elsewhere").iterdir())
+
+
+def test_junction_ws_dotclaude_refused(env):
+    mkjunction(env.tmp / "elsewhere", env.ws / ".claude")
+    with pytest.raises(LifecycleError, match="symlink|junction"):
+        env.propose("demo", "skill")
+
+
+def test_junction_global_asset_dir_refused(env):
+    mkjunction(env.tmp / "elsewhere", env.claude / "skills")
+    m = env.manifest("gdemo", "skill", scope="global", target="~/.claude/skills/gdemo")
+    with pytest.raises(LifecycleError, match="symlink|junction"):
+        env.propose("gdemo", "skill", manifest=m)
+
+
+def test_junction_global_dotclaude_refused(env):
+    mkjunction(env.tmp / "elsewhere", env.claude)
+    m = env.manifest("gdemo", "skill", scope="global", target="~/.claude/skills/gdemo")
+    with pytest.raises(LifecycleError, match="symlink|junction"):
+        env.propose("gdemo", "skill", manifest=m)
+
+
+def test_junction_created_after_approve_refused_at_promote(env):
+    m = env.manifest("commands", "script", target="scripts/reuse/commands")
+    cid = env.approved(name="commands", type="script", manifest=m)
+    say_id(env, cid)
+    mkjunction(env.claude, env.ws / "scripts" / "reuse")
+    with pytest.raises(LifecycleError):
+        lifecycle.promote(cid)
+    assert not (env.claude / "commands").exists()
+    assert env.rec(cid)["status"] == "approved"
+
+
+# ------------------------------------------------------------------ I1: collision not capped
+def test_collision_not_defeated_by_item_cap(env, monkeypatch):
+    monkeypatch.setattr(inventory, "MAX_ITEMS", 3)
+    plug = env.claude / "plugins" / "cache" / "m" / "p" / "1" / "skills"
+    for i in range(6):
+        (plug / f"s{i}").mkdir(parents=True)
+        (plug / f"s{i}" / "SKILL.md").write_text(f"---\nname: s{i}\n---\n", "utf-8")
+    late = env.claude / "plugins" / "cache" / "m" / "z" / "1" / "commands"
+    late.mkdir(parents=True)
+    (late / "dup.md").write_text("x", "utf-8")
+    assert len(inventory.inventory(env.ws, limit=inventory.MAX_ITEMS)) == 3  # capped
+    with pytest.raises(LifecycleError, match="collision"):
+        env.propose("dup", "skill")
+
+
+def test_collision_bare_skill_dir_entry(env):
+    (env.claude / "skills" / "Dup").mkdir(parents=True)  # no SKILL.md inside
+    with pytest.raises(LifecycleError, match="collision"):
+        env.propose("dup", "skill")
+
+
+# ------------------------------------------------------------------ I2: stale reject
+def test_reject_stale_needs_revision_leaves_cluster_alone(env):
+    a = env.propose("one", "skill")
+    env.review(a, "revise")
+    b = env.propose("two", "skill", sid="creator2")
+    calls_before = list(env.ledger.calls)
+    env.last_cid = a
+    lifecycle.reject(a, "stale")
+    assert env.rec(a)["status"] == "rejected" and env.rec(b)["status"] == "inactive"
+    assert env.ledger.calls == calls_before
+    assert env.ledger.clusters["c1"]["state"] == "candidate"
+
+
+def test_reject_open_candidate_resets_cluster_even_with_stale_closed_one(env):
+    a = env.propose("one", "skill")
+    env.review(a, "revise")
+    b = env.propose("two", "skill", sid="creator2")
+    env.last_cid = b
+    lifecycle.reject(b, "no")
+    assert env.ledger.calls[-1] == ("c1", "counting", True)
+
+
+# ------------------------------------------------------------------ M2 / M3 / M5 / M6
+def test_file_install_without_hardlinks_never_overwrites(env, monkeypatch):
+    cid = env.approved(name="demo", type="agent")
+    say_id(env, cid)
+    t = env.target(cid)
+    real = os.link
+
+    def nolink(src, dst, *a, **k):
+        if Path(dst) == t:
+            t.write_text("mine", "utf-8")
+            raise OSError("hard links unsupported")
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "link", nolink)
+    with pytest.raises(LifecycleError):
+        lifecycle.promote(cid)
+    assert t.read_text("utf-8") == "mine"
+
+
+def test_file_install_without_hardlinks_still_installs(env, monkeypatch):
+    cid = env.approved(name="demo", type="rule")
+    say_id(env, cid)
+
+    def nolink(*a, **k):
+        raise OSError("hard links unsupported")
+
+    monkeypatch.setattr(os, "link", nolink)
+    lifecycle.promote(cid)
+    assert hashing.tree_hash(env.target(cid)) == env.rec(cid)["payload_hash"]
+
+
+def test_symlink_swapped_in_during_copy_refused(env, monkeypatch):
+    p = env.payload()
+    real = lifecycle._is_link
+    seen = {"scan_done": False}
+
+    def late(path):
+        # first pass (scan) sees regular files; the copy loop re-checks and finds a link
+        if Path(path).name == "notes.md" and seen["scan_done"]:
+            return True
+        if Path(path).name == "notes.md":
+            seen["scan_done"] = True
+        return real(path)
+
+    monkeypatch.setattr(lifecycle, "_is_link", late)
+    with pytest.raises(LifecycleError, match="symlink"):
+        env.propose(payload=p)
+    assert lifecycle.status() == []
+
+
+def test_install_temp_not_inside_asset_dir(env, monkeypatch):
+    cid = env.approved()
+    say_id(env, cid)
+    seen = []
+    real = shutil.copytree
+
+    def spy(src, dst, *a, **k):
+        seen.append(Path(dst))
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(shutil, "copytree", spy)
+    lifecycle.promote(cid)
+    assert seen and seen[0].parent != env.target(cid).parent
+
+
+def test_approve_shows_verdict_and_findings(env, capsys):
+    cid = env.propose()
+    env.review(
+        cid,
+        v={
+            "hash": lifecycle.hash_of(cid),
+            "verdict": "approve-for-human",
+            "blocking": ["B-ITEM"],
+            "non_blocking": ["NB-ITEM"],
+        },
+    )
+    say_id(env, cid)
+    lifecycle.approve(cid, "alice")
+    out = capsys.readouterr().out
+    assert "approve-for-human" in out and "B-ITEM" in out and "NB-ITEM" in out

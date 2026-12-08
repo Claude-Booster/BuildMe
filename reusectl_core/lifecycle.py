@@ -6,6 +6,7 @@ go through `require_human()` and ask for the candidate id; independence of the r
 from guard-written, single-use attestations (see attest.py). Cluster data is reached only
 through `ledger_api`.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -215,14 +216,22 @@ def _clean_manifest(manifest) -> dict:
 
 
 def _allowed_root(m: dict, ws: Path) -> Path:
+    """Literal allowlisted dir, built from a realpath'd base (never through a link)."""
     if m["type"] == "script":
         return ws / "scripts" / "reuse"
-    base = Path.home() / ".claude" if m["scope"] == "global" else ws / ".claude"
+    if m["scope"] == "global":
+        base = Path(os.path.realpath(Path.home())) / ".claude"
+    else:
+        base = ws / ".claude"
     return base / TYPE_DIR[m["type"]]
 
 
 def _resolve_target(m: dict) -> Path:
-    """Resolve the manifest target; its parent must be exactly the allowlisted dir."""
+    """Resolve the manifest target; its parent must be exactly the allowlisted dir.
+
+    The allowlisted dir (and every component above it) must not be a symlink or
+    junction, otherwise a link could redirect an install outside the allowlist.
+    """
     ws_raw = m["workspace"]
     if not os.path.isabs(ws_raw):
         raise LifecycleError("workspace must be an absolute path")
@@ -243,21 +252,18 @@ def _resolve_target(m: dict) -> Path:
     if any(x in p.name.casefold() for x in PROTECTED):
         raise LifecycleError("protected target name")
     root = _allowed_root(m, ws)
+    if _nk(root) != os.path.normcase(str(root)):
+        raise LifecycleError(f"allowlisted directory is or is under a symlink/junction: {root}")
     if _nk(p.parent) != _nk(root):
         raise LifecycleError(f"target is not directly inside an allowlisted directory ({root})")
-    return Path(os.path.realpath(root)) / expected
+    return root / expected
 
 
 def _collision(name: str, ws: str, include_open: bool) -> str | None:
-    """Existing asset (any scope, plugins included) or, optionally, an open candidate."""
+    """Existing asset (any scope, plugins included, uncapped) or, optionally, an open candidate."""
     want = name.casefold()
-    for it in inv.inventory(ws):
-        if it["kind"] == "claude-md":
-            continue
-        pth = Path(it["path"])
-        stem = pth.parent.name if pth.name.lower() == "skill.md" else pth.stem
-        if want in (it["name"].casefold(), stem.casefold()):
-            return it["path"]
+    if want in inv.existing_names(ws):
+        return f"'{name}'"
     if include_open:
         for cid, rec in _load().items():
             if rec.get("status") in OPEN and str(rec.get("name", "")).casefold() == want:
@@ -310,9 +316,11 @@ def _scan_payload(src: Path, m: dict) -> list[tuple[str, Path]]:
 def _copy_files(files: list[tuple[str, Path]], dst: Path) -> None:
     dst = Path(dst)
     for rel, full in files:
+        if _is_link(full):
+            raise LifecycleError(f"symlink appeared while copying: {rel}")
         out = dst / rel
         out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(full, out)
+        shutil.copy2(full, out, follow_symlinks=False)
 
 
 def _list_files(root: Path) -> list[str]:
@@ -336,8 +344,9 @@ def _read_json(p: Path, what: str):
         raise LifecycleError(f"{what} unreadable or not valid JSON") from None
 
 
-def _integrity(rec: dict, *, payload: bool = True, review: bool = False,
-               approval: bool = False) -> dict:
+def _integrity(
+    rec: dict, *, payload: bool = True, review: bool = False, approval: bool = False
+) -> dict:
     """Recompute and compare every hash bound to the record; returns the manifest."""
     cdir = _cdir(rec["id"])
     m = _read_json(cdir / "manifest.json", "manifest.json")
@@ -361,16 +370,21 @@ def _integrity(rec: dict, *, payload: bool = True, review: bool = False,
         doc = _read_json(cdir / "review.json", "review.json")
         if _canon_hash(doc) != rec["review_hash"]:
             raise LifecycleError("review hash mismatch: review.json was modified")
-        if (doc.get("payload_hash") != rec["payload_hash"]
-                or doc.get("manifest_hash") != rec["manifest_hash"]
-                or doc.get("verdict") != "approve-for-human"):
+        if (
+            doc.get("payload_hash") != rec["payload_hash"]
+            or doc.get("manifest_hash") != rec["manifest_hash"]
+            or doc.get("verdict") != "approve-for-human"
+        ):
             raise LifecycleError("review does not approve this payload/manifest")
     if approval:
         ap = rec.get("approval")
-        if not (isinstance(ap, dict) and ap.get("by")
-                and ap.get("payload_hash") == rec["payload_hash"]
-                and ap.get("manifest_hash") == rec["manifest_hash"]
-                and ap.get("review_hash") == rec["review_hash"]):
+        if not (
+            isinstance(ap, dict)
+            and ap.get("by")
+            and ap.get("payload_hash") == rec["payload_hash"]
+            and ap.get("manifest_hash") == rec["manifest_hash"]
+            and ap.get("review_hash") == rec["review_hash"]
+        ):
             raise LifecycleError("no valid approval bound to the current hashes")
     return m
 
@@ -406,6 +420,9 @@ def _show(rec: dict) -> None:
         *[f"  {f}" for f in _list_files(_cdir(rec["id"]) / "payload")],
         *_who("Creator", rec.get("creator")),
         *_who("Reviewer", review.get("reviewer") if review else None),
+        f"Verdict: {review.get('verdict') if review else None}",
+        "Blocking: " + json.dumps(review.get("blocking") if review else None),
+        "Non-blocking: " + json.dumps(review.get("non_blocking") if review else None),
         f"Proposed at {_fmt_ts(rec.get('created'))}",
         "",
     ]
@@ -425,8 +442,21 @@ def hash_of(cid: str) -> str:
         raise LifecycleError(f"cannot hash payload: {e}") from None
 
 
-_STATUS_KEYS = ("id", "status", "name", "type", "scope", "cluster", "workspace", "target",
-                "manifest_hash", "payload_hash", "review_hash", "created", "updated")
+_STATUS_KEYS = (
+    "id",
+    "status",
+    "name",
+    "type",
+    "scope",
+    "cluster",
+    "workspace",
+    "target",
+    "manifest_hash",
+    "payload_hash",
+    "review_hash",
+    "created",
+    "updated",
+)
 
 
 def status(cid: str | None = None) -> list[dict]:
@@ -469,8 +499,7 @@ def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
         if _nk(m["workspace"]) not in {_nk(w) for w in ledger_api.workspaces(m["cluster"])}:
             raise LifecycleError("workspace was not seen in this cluster's events")
         data = _load()
-        if any(r.get("cluster") == m["cluster"] and r.get("status") in OPEN
-               for r in data.values()):
+        if any(r.get("cluster") == m["cluster"] and r.get("status") in OPEN for r in data.values()):
             raise LifecycleError("cluster already has an open candidate")
         if os.path.lexists(target):
             raise LifecycleError(f"target already exists: {target}")
@@ -480,20 +509,33 @@ def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
         if not isinstance(sid, str) or not sid:
             raise LifecycleError("attestation has no session_id")
         srec = sessions.get(sid) or {}
-        creator = {"session_id": sid, "agent_type": att.get("agent_type"),
-                   "agent_id": att.get("agent_id"), "model": srec.get("model"),
-                   "nested": bool(srec.get("nested")), "ts": att.get("ts")}
+        creator = {
+            "session_id": sid,
+            "agent_type": att.get("agent_type"),
+            "agent_id": att.get("agent_id"),
+            "model": srec.get("model"),
+            "nested": bool(srec.get("nested")),
+            "ts": att.get("ts"),
+        }
         cid = time.strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:6]
         cdir = _cdir(cid)
         try:
             _copy_files(files, cdir / "payload")
             write_json(f"candidates/{cid}/manifest.json", m)
             rec = {
-                "id": cid, "status": "inactive", "cluster": m["cluster"], "name": m["name"],
-                "type": m["type"], "scope": m["scope"], "workspace": m["workspace"],
-                "target": str(target), "manifest_hash": _canon_hash(m),
-                "payload_hash": tree_hash(cdir / "payload"), "review_hash": None,
-                "creator": creator, "created": time.time(),
+                "id": cid,
+                "status": "inactive",
+                "cluster": m["cluster"],
+                "name": m["name"],
+                "type": m["type"],
+                "scope": m["scope"],
+                "workspace": m["workspace"],
+                "target": str(target),
+                "manifest_hash": _canon_hash(m),
+                "payload_hash": tree_hash(cdir / "payload"),
+                "review_hash": None,
+                "creator": creator,
+                "created": time.time(),
             }
             data[cid] = rec
             _save(data)
@@ -506,13 +548,25 @@ def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
         except BaseException:
             _rm(cdir)
             raise
-        audit.append("proposed", id=cid, cluster=m["cluster"], name=m["name"],
-                     payload_hash=rec["payload_hash"], session=sid)
+        audit.append(
+            "proposed",
+            id=cid,
+            cluster=m["cluster"],
+            name=m["name"],
+            payload_hash=rec["payload_hash"],
+            session=sid,
+        )
     return cid
 
 
 # ----------------------------------------------------------------------------- review
-def _verdict_fields(verdict) -> tuple[str, list, list]:
+def _verdict_fields(raw) -> tuple[dict, str, list, list]:
+    if not isinstance(raw, (bytes, bytearray)):
+        raise LifecycleError("verdict bytes are required (read the verdict file once)")
+    try:
+        verdict = json.loads(bytes(raw).decode("utf-8-sig"))
+    except ValueError:
+        raise LifecycleError("verdict is not valid UTF-8 JSON") from None
     if not isinstance(verdict, dict):
         raise LifecycleError("verdict must be a JSON object")
     v = verdict.get("verdict")
@@ -524,21 +578,35 @@ def _verdict_fields(verdict) -> tuple[str, list, list]:
         if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
             raise LifecycleError(f"{k} must be a list of strings")
         lists.append(val)
-    return v, lists[0], lists[1]
+    return verdict, v, lists[0], lists[1]
 
 
-def review(cid: str, verdict: dict, *, argv: list[str] | None = None) -> None:
+def review(
+    cid: str, verdict=None, *, argv: list[str] | None = None, verdict_bytes: bytes | None = None
+) -> None:
+    """Record an independent review.
+
+    The CLI must read the verdict file ONCE and pass the raw bytes as `verdict_bytes`
+    (or as `verdict`). They are parsed here, and their sha256 must equal the guard's
+    `verdict_sha` in the attestation, so a file swapped after the guard looked is refused.
+    """
+    raw = verdict_bytes if verdict_bytes is not None else verdict
     argv = list(sys.argv[1:] if argv is None else argv)
     with state_lock():
         rec = _get(cid)
         _require_state(rec, "review")
         if len(argv) < 2 or argv[0] != "review" or argv[1] != cid:
             raise LifecycleError("attestation argv must be 'review <id> ...'")
-        v, blocking, non_blocking = _verdict_fields(verdict)
+        verdict, v, blocking, non_blocking = _verdict_fields(raw)
         _integrity(rec)
         if verdict.get("hash") != rec["payload_hash"]:
             raise LifecycleError("verdict hash does not match the payload hash")
         att = _consume(argv, "review")
+        vsha = att.get("verdict_sha")
+        if not isinstance(vsha, str) or not vsha:
+            raise LifecycleError("attestation has no verdict_sha; refusing")
+        if hashlib.sha256(bytes(raw)).hexdigest() != vsha:
+            raise LifecycleError("verdict file changed after the guard attested it; refusing")
         sid = att.get("session_id")
         if not isinstance(sid, str) or not sid:
             raise LifecycleError("attestation has no session_id")
@@ -555,21 +623,29 @@ def review(cid: str, verdict: dict, *, argv: list[str] | None = None) -> None:
         if not isinstance(model, str) or not model.strip():
             raise LifecycleError("reviewer model is not recorded; restart the reviewer")
         doc = {
-            "verdict": v, "payload_hash": rec["payload_hash"],
-            "manifest_hash": rec["manifest_hash"], "cluster": rec["cluster"],
-            "blocking": blocking, "non_blocking": non_blocking,
-            "reviewer": {"session_id": sid, "agent_type": att.get("agent_type"),
-                         "model": model, "nested": bool(srec.get("nested")),
-                         "ts": time.time()},
+            "verdict": v,
+            "verdict_sha": vsha,
+            "payload_hash": rec["payload_hash"],
+            "manifest_hash": rec["manifest_hash"],
+            "cluster": rec["cluster"],
+            "blocking": blocking,
+            "non_blocking": non_blocking,
+            "reviewer": {
+                "session_id": sid,
+                "agent_type": att.get("agent_type"),
+                "model": model,
+                "nested": bool(srec.get("nested")),
+                "ts": time.time(),
+            },
         }
         write_json(f"candidates/{cid}/review.json", doc)
         new = VERDICTS[v]
         _commit(cid, "review", new, review_hash=_canon_hash(doc), reviewer=doc["reviewer"])
         if new == "rejected":
-            ledger_api.set_cluster_state(rec["cluster"], "counting", cooldown=True)
+            _reset_cluster(rec["cluster"], cid)
         elif new == "needs-revision":
             ledger_api.set_cluster_state(rec["cluster"], "signaled")
-        audit.append("reviewed", id=cid, verdict=v, session=sid, model=model)
+        audit.append("reviewed", id=cid, verdict=v, session=sid, model=model, verdict_sha=vsha)
 
 
 # ----------------------------------------------------------------------------- human commands
@@ -586,30 +662,37 @@ def approve(cid: str, approver: str) -> None:
         rec = _get(cid)
         _require_state(rec, "approve")
         _integrity(rec, review=True)
-        approval = {"by": approver.strip(), "ts": time.time(),
-                    "payload_hash": rec["payload_hash"], "manifest_hash": rec["manifest_hash"],
-                    "review_hash": rec["review_hash"]}
+        approval = {
+            "by": approver.strip(),
+            "ts": time.time(),
+            "payload_hash": rec["payload_hash"],
+            "manifest_hash": rec["manifest_hash"],
+            "review_hash": rec["review_hash"],
+        }
         _commit(cid, "approve", "approved", approval=approval)
         audit.append("approved", id=cid, by=approval["by"], payload_hash=rec["payload_hash"])
     print(f"approved {cid}. Next: promote {cid}")
 
 
 def _install(staging: Path, target: Path, cid: str, is_file: bool) -> None:
-    parent = target.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    tmp = parent / f".tmp-{cid}"
+    """Install from the staged copy.
+
+    The temp copy lives beside the allowlisted dir (not in it) so Claude Code never
+    discovers a half-installed asset.
+    """
+    root = target.parent
+    root.mkdir(parents=True, exist_ok=True)
+    tmp = root.parent / f".reuse-tmp-{cid}"
     _rm(tmp)
     try:
         if is_file:
             shutil.copy2(staging / target.name, tmp)
             try:
-                os.link(tmp, target)  # atomic, fails if the target appeared meanwhile
+                os.link(tmp, target)  # atomic and fails if the target appeared meanwhile
             except FileExistsError:
                 raise LifecycleError(f"target exists: {target}") from None
             except OSError:
-                if os.path.lexists(target):
-                    raise LifecycleError(f"target exists: {target}") from None
-                os.rename(tmp, target)
+                _exclusive_copy(tmp, target)  # no hard links here: exclusive create, no replace
         else:
             shutil.copytree(staging, tmp)
             try:
@@ -620,6 +703,19 @@ def _install(staging: Path, target: Path, cid: str, is_file: bool) -> None:
                 raise
     finally:
         _rm(tmp)
+
+
+def _exclusive_copy(src: Path, dst: Path) -> None:
+    try:
+        out = open(dst, "xb")
+    except FileExistsError:
+        raise LifecycleError(f"target exists: {dst}") from None
+    try:
+        with out, open(src, "rb") as f:
+            shutil.copyfileobj(f, out)
+    except BaseException:
+        _rm(dst)
+        raise
 
 
 def promote(cid: str) -> None:
@@ -669,6 +765,16 @@ def promote(cid: str) -> None:
     print(f"promoted {cid} -> {target}. Restart Claude Code to load it.")
 
 
+def _reset_cluster(cluster: str, cid: str) -> None:
+    """Back to counting + cooldown, unless another candidate of the cluster is still open."""
+    if any(
+        r.get("cluster") == cluster and r.get("status") in OPEN and i != cid
+        for i, r in _load().items()
+    ):
+        return
+    ledger_api.set_cluster_state(cluster, "counting", cooldown=True)
+
+
 def _target_state(rec: dict) -> str:
     """'gone', or 'intact'; raises when the installed target differs from the promoted hash."""
     target = Path(rec["target"])
@@ -708,7 +814,7 @@ def rollback(cid: str) -> None:
             except OSError as e:
                 raise LifecycleError(f"could not remove target: {e}") from None
         _commit(cid, "rollback", "rolled-back")
-        ledger_api.set_cluster_state(rec["cluster"], "counting", cooldown=True)
+        _reset_cluster(rec["cluster"], cid)
         audit.append("rolled-back", id=cid, target=str(target), removed=state == "intact")
     print(f"rolled back {cid}.")
 
@@ -724,10 +830,12 @@ def reject(cid: str, reason: str) -> None:
     with state_lock():
         rec = _get(cid)
         _require_state(rec, "reject")
+        was_open = rec["status"] in OPEN
         _commit(cid, "reject", "rejected", reject_reason=reason.strip())
-        ledger_api.set_cluster_state(rec["cluster"], "counting", cooldown=True)
+        if was_open:  # a stale needs-revision candidate must not disturb the cluster
+            _reset_cluster(rec["cluster"], cid)
         audit.append("rejected", id=cid, reason=reason.strip())
-    print(f"rejected {cid}; cluster {rec['cluster']} is in cooldown.")
+    print(f"rejected {cid}.")
 
 
 def decline(cluster: str, reason: str) -> None:
@@ -738,8 +846,7 @@ def decline(cluster: str, reason: str) -> None:
         c = ledger_api.get_cluster(cluster)
         if not c:
             raise LifecycleError(f"unknown cluster: {cluster}")
-        if any(r.get("cluster") == cluster and r.get("status") in OPEN
-               for r in _load().values()):
+        if any(r.get("cluster") == cluster and r.get("status") in OPEN for r in _load().values()):
             raise LifecycleError("cluster has an open candidate; reject it first")
         ledger_api.set_cluster_state(cluster, "counting", cooldown=True)
         audit.append("declined", cluster=cluster, reason=reason.strip())
