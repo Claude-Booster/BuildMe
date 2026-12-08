@@ -121,8 +121,7 @@ def test_foreign_hooks_preserved_and_updated_in_place(env):
     assert s["permissions"]["deny"] == ["Read(.env)", "Agent(reuse-reviewer)"]
     # a later foreign group must not be reordered by a re-run
     s["hooks"]["Stop"].append({"hooks": [foreign]})
-    dumped = json.dumps(s, indent=2, ensure_ascii=False) + "
-"
+    dumped = json.dumps(s, indent=2, ensure_ascii=False) + "\n"
     (cdir / "settings.json").write_bytes(dumped.encode("utf-8"))
     before = (cdir / "settings.json").read_bytes()
     run(env)
