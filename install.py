@@ -29,7 +29,8 @@ SKILL = "reuse-candidate"
 AGENT = "reuse-reviewer"
 DENY = f"Agent({AGENT})"
 GUARD_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell"
-# (event, subcommand, matcher or None)
+# (event, subcommand, matcher or None); `timeout` is seconds per the hooks docs, set
+# explicitly so a slow guard is cancelled quickly instead of waiting on the 600 s default.
 HOOKS = [
     ("SessionStart", "session", None),
     ("PostModelSwitch", "session", None),
@@ -37,6 +38,7 @@ HOOKS = [
     ("Stop", "stop", None),
     ("PreToolUse", "guard", GUARD_MATCHER),
 ]
+TIMEOUTS = {"guard": 5, "session": 10, "capture": 10, "stop": 10}
 
 
 class Refusal(Exception):
@@ -265,7 +267,12 @@ def _merge_settings(obj: dict, ctx: Ctx) -> tuple[dict, bool]:
     hooks = new.setdefault("hooks", {})
     for event, sub, matcher in HOOKS:
         groups = hooks.setdefault(event, [])
-        entry = {"type": "command", "command": sys.executable, "args": [str(ctx.launcher), sub]}
+        entry = {
+            "type": "command",
+            "command": sys.executable,
+            "args": [str(ctx.launcher), sub],
+            "timeout": TIMEOUTS[sub],
+        }
         group: dict = {}
         if matcher:
             group["matcher"] = matcher

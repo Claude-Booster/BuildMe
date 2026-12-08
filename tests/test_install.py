@@ -68,6 +68,7 @@ def test_fresh_install(env):
             "type": "command",
             "command": sys.executable,
             "args": [str(launcher), sub],
+            "timeout": 5 if sub == "guard" else 10,
         }
         assert "-I" not in hook["args"]
     assert s["hooks"]["PreToolUse"][0]["matcher"] == (
@@ -444,3 +445,19 @@ def test_never_touches_real_home(env, monkeypatch):
     monkeypatch.setattr(install.Path, "home", staticmethod(boom))
     assert run(env) == 0
     assert run(env, "--uninstall") == 0
+
+
+def test_timeout_added_to_old_entry_and_removed_on_uninstall(env):
+    user, _ = env
+    run(env)
+    s = settings(user)
+    for groups in s["hooks"].values():
+        del groups[0]["hooks"][0]["timeout"]
+    (user / ".claude" / "settings.json").write_text(json.dumps(s), encoding="utf-8")
+    run(env)
+    assert settings(user)["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] == 5
+    s = settings(user)
+    s["theme"] = "x"
+    (user / ".claude" / "settings.json").write_text(json.dumps(s), encoding="utf-8")
+    run(env, "--uninstall")
+    assert "hooks" not in settings(user)
