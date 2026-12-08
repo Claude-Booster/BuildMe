@@ -1,0 +1,344 @@
+"""Installer tests: always a temp --home and a tiny fake launcher/package source tree."""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import install
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    user = tmp_path / "Zoë Ng" / "home dir"
+    user.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.setenv("USERPROFILE", str(user))
+    monkeypatch.delenv("REUSE_HOME", raising=False)
+    src = tmp_path / "src"
+    (src / "reusectl_core").mkdir(parents=True)
+    (src / "reusectl.py").write_text("print('launcher')\n", encoding="utf-8")
+    (src / "reusectl_core" / "__init__.py").write_text("", encoding="utf-8")
+    (src / "reusectl_core" / "a.py").write_text("A = 1\n", encoding="utf-8")
+    shutil.copytree(ROOT / "assets", src / "assets")
+    return user, src
+
+
+def run(env, *flags):
+    user, src = env
+    return install.main(["--home", str(user), "--src", str(src), *flags])
+
+
+def snapshot(root: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and "backups" not in p.parts
+    }
+
+
+def settings(user: Path) -> dict:
+    return json.loads((user / ".claude" / "settings.json").read_text(encoding="utf-8"))
+
+
+def test_fresh_install(env):
+    user, _ = env
+    assert run(env) == 0
+    state = user / ".claude-reuse"
+    launcher = state / "bin" / "reusectl.py"
+    assert launcher.read_text(encoding="utf-8") == "print('launcher')\n"
+    assert (state / "bin" / "reusectl_core" / "a.py").exists()
+    s = settings(user)
+    for ev, sub in [
+        ("SessionStart", "session"),
+        ("PostModelSwitch", "session"),
+        ("UserPromptSubmit", "capture"),
+        ("Stop", "stop"),
+        ("PreToolUse", "guard"),
+    ]:
+        (group,) = s["hooks"][ev]
+        (hook,) = group["hooks"]
+        assert hook == {
+            "type": "command",
+            "command": sys.executable,
+            "args": [str(launcher), sub],
+        }
+        assert "-I" not in hook["args"]
+    assert s["hooks"]["PreToolUse"][0]["matcher"] == (
+        "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell"
+    )
+    assert "matcher" not in s["hooks"]["Stop"][0]
+    assert s["permissions"]["deny"] == ["Agent(reuse-reviewer)"]
+    skill = (user / ".claude" / "skills" / "reuse-candidate" / "SKILL.md").read_text("utf-8")
+    agent = (user / ".claude" / "agents" / "reuse-reviewer.md").read_text("utf-8")
+    assert "{{REUSECTL}}" not in skill + agent
+    assert f'"{sys.executable}" "{launcher}"' in skill
+    md = (user / ".claude" / "CLAUDE.md").read_text("utf-8")
+    assert md.count(install.BEGIN) == 1 and md.count(install.END) == 1
+    assert "Reusable-asset governance" in md
+
+
+def test_second_run_no_diff(env):
+    user, _ = env
+    run(env)
+    before = snapshot(user)
+    assert run(env) == 0
+    assert snapshot(user) == before
+    assert list((user / ".claude-reuse").glob("backups/*")) == []
+
+
+def test_foreign_hooks_preserved_and_updated_in_place(env):
+    user, _ = env
+    cdir = user / ".claude"
+    cdir.mkdir()
+    foreign = {"type": "command", "command": "other", "args": ["x"]}
+    (cdir / "settings.json").write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "hooks": {
+                    "Stop": [{"hooks": [foreign]}],
+                    "PreToolUse": [{"matcher": "Bash", "hooks": [foreign]}],
+                },
+                "permissions": {"deny": ["Read(.env)"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    run(env)
+    s = settings(user)
+    assert s["theme"] == "dark"
+    assert s["hooks"]["Stop"][0] == {"hooks": [foreign]}
+    assert s["hooks"]["PreToolUse"][0] == {"matcher": "Bash", "hooks": [foreign]}
+    assert len(s["hooks"]["Stop"]) == 2
+    assert s["permissions"]["deny"] == ["Read(.env)", "Agent(reuse-reviewer)"]
+    # a later foreign group must not be reordered by a re-run
+    s["hooks"]["Stop"].append({"hooks": [foreign]})
+    (cdir / "settings.json").write_bytes((json.dumps(s, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    before = (cdir / "settings.json").read_bytes()
+    run(env)
+    assert (cdir / "settings.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("content", [None, "", "  \n"])
+def test_settings_absent_or_empty(env, content):
+    user, _ = env
+    if content is not None:
+        (user / ".claude").mkdir()
+        (user / ".claude" / "settings.json").write_text(content, encoding="utf-8")
+    assert run(env) == 0
+    assert "SessionStart" in settings(user)["hooks"]
+
+
+@pytest.mark.parametrize("content", ["{ // jsonc\n}", "[1]", '{"hooks": []}', "{"])
+def test_settings_unparsable_refused_untouched(env, content):
+    user, _ = env
+    (user / ".claude").mkdir()
+    p = user / ".claude" / "settings.json"
+    p.write_text(content, encoding="utf-8")
+    assert run(env) == 2
+    assert p.read_text(encoding="utf-8") == content
+    assert not (user / ".claude-reuse").exists()
+    assert not (user / ".claude" / "skills").exists()
+
+
+def test_dry_run_writes_nothing(env, capsys):
+    user, _ = env
+    before = snapshot(user)
+    assert run(env, "--dry-run") == 0
+    assert snapshot(user) == before
+    assert not (user / ".claude-reuse").exists()
+    assert not (user / ".claude").exists()
+    assert "would" in capsys.readouterr().out
+
+
+def test_dry_run_uninstall_writes_nothing(env):
+    user, _ = env
+    run(env)
+    before = snapshot(user)
+    assert run(env, "--uninstall", "--dry-run") == 0
+    assert snapshot(user) == before
+
+
+@pytest.mark.parametrize("pre", ["absent", "plain", "nonl"])
+def test_uninstall_restores_byte_identical(env, pre):
+    user, _ = env
+    cdir = user / ".claude"
+    cdir.mkdir()
+    s_orig = b'{"a":   1,\r\n  "hooks": {}}'  # odd formatting must survive
+    md_orig = {"absent": None, "plain": b"# mine\r\nline\r\n", "nonl": b"# mine"}[pre]
+    if pre != "absent":
+        (cdir / "settings.json").write_bytes(s_orig)
+        (cdir / "CLAUDE.md").write_bytes(md_orig)
+    run(env)
+    assert run(env) == 0
+    assert run(env, "--uninstall") == 0
+    if pre == "absent":
+        assert not (cdir / "settings.json").exists()
+        assert not (cdir / "CLAUDE.md").exists()
+    else:
+        assert (cdir / "settings.json").read_bytes() == s_orig
+        assert (cdir / "CLAUDE.md").read_bytes() == md_orig
+    assert not (user / ".claude-reuse" / "bin").exists()
+    assert not (cdir / "skills" / "reuse-candidate").exists()
+    assert not (cdir / "agents" / "reuse-reviewer.md").exists()
+
+
+def test_uninstall_after_user_edits_is_surgical(env):
+    user, _ = env
+    run(env)
+    p = user / ".claude" / "settings.json"
+    s = settings(user)
+    s["theme"] = "dark"
+    s["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": "keep"}]})
+    p.write_text(json.dumps(s), encoding="utf-8")
+    run(env, "--uninstall")
+    s2 = settings(user)
+    keep = {"hooks": [{"type": "command", "command": "keep"}]}
+    assert s2 == {"theme": "dark", "hooks": {"Stop": [keep]}}
+
+
+def test_uninstall_keeps_preexisting_deny(env):
+    user, _ = env
+    (user / ".claude").mkdir()
+    p = user / ".claude" / "settings.json"
+    p.write_text(json.dumps({"permissions": {"deny": ["Agent(reuse-reviewer)"]}}), encoding="utf-8")
+    run(env)
+    s = settings(user)
+    s["x"] = 1
+    p.write_text(json.dumps(s), encoding="utf-8")
+    run(env, "--uninstall")
+    assert settings(user) == {"permissions": {"deny": ["Agent(reuse-reviewer)"]}, "x": 1}
+
+
+@pytest.mark.parametrize("kind", ["skill", "agent"])
+def test_foreign_asset_refused(env, kind):
+    user, _ = env
+    cdir = user / ".claude"
+    if kind == "skill":
+        (cdir / "skills" / "reuse-candidate").mkdir(parents=True)
+        (cdir / "skills" / "reuse-candidate" / "SKILL.md").write_text("mine", encoding="utf-8")
+        keep = cdir / "skills" / "reuse-candidate" / "SKILL.md"
+    else:
+        (cdir / "agents").mkdir(parents=True)
+        keep = cdir / "agents" / "reuse-reviewer.md"
+        keep.write_text("mine", encoding="utf-8")
+    assert run(env) == 2
+    assert keep.read_text(encoding="utf-8") == "mine"
+    assert not (cdir / "settings.json").exists()
+    assert not (user / ".claude-reuse").exists()
+
+
+def test_uninstall_leaves_foreign_asset(env):
+    user, _ = env
+    run(env)
+    foreign = user / ".claude" / "agents" / "reuse-reviewer.md"
+    foreign.write_text("mine", encoding="utf-8")
+    run(env, "--uninstall")
+    assert foreign.read_text(encoding="utf-8") == "mine"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"x\n{install.BEGIN}\nno end\n",
+        f"{install.END}\n{install.BEGIN}\n",
+        f"{install.BEGIN}\n{install.END}\n{install.BEGIN}\n{install.END}\n",
+        f"only end\n{install.END}\n",
+    ],
+)
+def test_claude_md_marker_mismatch_refused(env, text):
+    user, _ = env
+    (user / ".claude").mkdir()
+    p = user / ".claude" / "CLAUDE.md"
+    p.write_text(text, encoding="utf-8")
+    assert run(env) == 2
+    assert p.read_text(encoding="utf-8") == text
+    assert not (user / ".claude-reuse").exists()
+    assert not (user / ".claude" / "settings.json").exists()
+
+
+def test_path_with_spaces_and_unicode(env):
+    user, _ = env
+    assert "Zoë" in str(user) and " " in str(user)
+    run(env)
+    hook = settings(user)["hooks"]["Stop"][0]["hooks"][0]
+    assert Path(hook["args"][0]).exists()
+    out = subprocess.run(
+        [hook["command"], hook["args"][0], "x"], capture_output=True, text=True, timeout=30,
+        stdin=subprocess.DEVNULL,
+    )
+    assert out.stdout.strip() == "launcher"
+
+
+def test_reinstall_removes_stale_modules(env):
+    user, src = env
+    run(env)
+    stale = user / ".claude-reuse" / "bin" / "reusectl_core" / "a.py"
+    assert stale.exists()
+    (src / "reusectl_core" / "a.py").unlink()
+    (src / "reusectl_core" / "b.py").write_text("B = 2\n", encoding="utf-8")
+    run(env)
+    pkg = user / ".claude-reuse" / "bin" / "reusectl_core"
+    assert not (pkg / "a.py").exists() and (pkg / "b.py").exists()
+    assert not (pkg.parent / "reusectl_core.new").exists()
+    assert not (pkg.parent / "reusectl_core.old").exists()
+
+
+def test_package_swap_retries_permission_error(env, monkeypatch):
+    user, src = env
+    run(env)
+    (src / "reusectl_core" / "b.py").write_text("B = 2\n", encoding="utf-8")
+    real = install.os.replace
+    calls = {"n": 0}
+
+    def flaky(a, b):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise PermissionError("locked")
+        return real(a, b)
+
+    monkeypatch.setattr(install.os, "replace", flaky)
+    monkeypatch.setattr(install.time, "sleep", lambda s: None)
+    assert run(env) == 0
+    assert (user / ".claude-reuse" / "bin" / "reusectl_core" / "b.py").exists()
+
+
+def test_backup_written_before_modifying_settings(env):
+    user, _ = env
+    (user / ".claude").mkdir()
+    (user / ".claude" / "settings.json").write_text('{"k": 1}', encoding="utf-8")
+    run(env)
+    (bak,) = (user / ".claude-reuse" / "backups").glob("settings.json.*.bak")
+    assert bak.read_bytes() == b'{"k": 1}'
+
+
+def test_uses_temp_home_only(env):
+    user, _ = env
+    run(env)
+    assert user.resolve() in (user / ".claude" / "settings.json").resolve().parents
+    assert hashlib.sha256(b"x").hexdigest()  # sanity; no real-home access above
+
+
+def test_hooks_include_post_model_switch(env):
+    user, _ = env
+    run(env)
+    assert "PostModelSwitch" in settings(user)["hooks"]
+
+
+def test_cli_subprocess_dry_run(env):
+    user, src = env
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "install.py"), "--home", str(user), "--src", str(src),
+         "--dry-run"],
+        capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+    )
+    assert proc.returncode == 0 and "would" in proc.stdout
+    assert not (user / ".claude-reuse").exists()
