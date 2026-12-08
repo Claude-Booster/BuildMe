@@ -27,7 +27,7 @@
 
   <!-- rejects -->
   <line class="x" x1="155" y1="160" x2="235" y2="160"/><text class="r" x="195" y="182" text-anchor="middle">reject</text>
-  <line class="x" x1="300" y1="86" x2="300" y2="144"/><text class="r" x="308" y="120">reject</text>
+  <line class="x" x1="300" y1="86" x2="300" y2="144"/><text class="r" x="292" y="120" text-anchor="end">reject</text>
   <path class="x" d="M520 86 V120 H330 V144"/><text class="r" x="430" y="114" text-anchor="middle">reject</text>
   <path class="x" d="M70 86 V108 H20 V215 H300 V176"/><text class="r" x="160" y="230" text-anchor="middle">reject (from inactive)</text>
 
