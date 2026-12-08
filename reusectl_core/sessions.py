@@ -1,4 +1,5 @@
 """Recorded session metadata: {session_id: {model, agent_type, nested, ts}}."""
+
 from __future__ import annotations
 
 from .io import read_json, write_json

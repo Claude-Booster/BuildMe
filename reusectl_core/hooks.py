@@ -1,4 +1,5 @@
 """Hook entry points: session, capture, stop, guard. Never raise; exit 0."""
+
 from __future__ import annotations
 
 import io
@@ -27,12 +28,15 @@ def session() -> None:
         # informational only (shown at approve, never a refusal gate): the session that
         # launched this process differs from the hook's own session
         parent = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-        sessions.put(sid, {
-            "model": _str(p, "model") or _str(p, "to_model") or prev.get("model"),
-            "agent_type": _str(p, "agent_type") or prev.get("agent_type"),
-            "nested": bool(parent) and parent != sid,
-            "ts": time.time(),
-        })
+        sessions.put(
+            sid,
+            {
+                "model": _str(p, "model") or _str(p, "to_model") or prev.get("model"),
+                "agent_type": _str(p, "agent_type") or prev.get("agent_type"),
+                "nested": bool(parent) and parent != sid,
+                "ts": time.time(),
+            },
+        )
     except Exception:
         pass
 
@@ -78,10 +82,13 @@ def guard() -> None:
         text = raw.decode("utf-8", "replace").lower().replace("\\", "/")
         keys = ("reusect", "claude-re", "reuse_home", ".claude", "claude.md", "settings")
         if any(k in text for k in keys):
-            out = {"hookSpecificOutput": {
-                "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": f"guard unavailable ({type(exc).__name__}); closed",
-            }}
+            out = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": f"guard unavailable ({type(exc).__name__}); closed",
+                }
+            }
             sys.stdout.write(json.dumps(out))
             sys.stdout.flush()
         else:

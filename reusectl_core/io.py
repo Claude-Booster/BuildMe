@@ -1,4 +1,5 @@
 """Atomic JSON IO, hook stdin parsing, salt and keyed hashing."""
+
 from __future__ import annotations
 
 import contextlib

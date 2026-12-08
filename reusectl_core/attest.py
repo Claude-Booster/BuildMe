@@ -1,4 +1,5 @@
 """Guard-written, reusectl-consumed attestations (60 s TTL, single use)."""
+
 from __future__ import annotations
 
 import hashlib

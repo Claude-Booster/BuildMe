@@ -3,6 +3,7 @@
 Threat model: tripwire plus human checkpoint against an over-eager or prompt-injected
 model (design section 3), not a sandbox against a hostile local process.
 """
+
 from __future__ import annotations
 
 import fnmatch
@@ -17,8 +18,12 @@ from pathlib import Path
 
 from . import attest, paths, sessions
 
-FILE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path",
-              "NotebookEdit": "notebook_path"}
+FILE_TOOLS = {
+    "Write": "file_path",
+    "Edit": "file_path",
+    "MultiEdit": "file_path",
+    "NotebookEdit": "notebook_path",
+}
 SHELL_TOOLS = ("Bash", "PowerShell")
 SUBS = "status|inventory|propose|review|decline|hash"
 ASK_SUBDIRS = ("skills", "agents", "rules", "commands")
@@ -39,7 +44,9 @@ BUDGET_ENTRIES = 2000
 MAX_BRACE = 64
 _CD_RE = re.compile(
     r"(?:^|[;&|(\s])(?:cd|chdir|pushd|set-location|sl)"
-    r"(?:\s+-(?:path|literalpath|lp))?\s+(\"[^\"]+\"|'[^']+'|[^\s;&|)]+)", re.I)
+    r"(?:\s+-(?:path|literalpath|lp))?\s+(\"[^\"]+\"|'[^']+'|[^\s;&|)]+)",
+    re.I,
+)
 GLOB_CHARS = "*?["
 _LOOPBACK = {"localhost", "127.0.0.1", "::1", "[::1]", ".", "?"}
 
@@ -120,8 +127,12 @@ def _abs(p: str, cwd: str) -> str:
             else:
                 break
         low = p.lower()
-        if (low.startswith(("globalroot", "volume{", "harddiskvolume"))
-                or "\\globalroot" in low or "volume{" in low or low.startswith("\\device")):
+        if (
+            low.startswith(("globalroot", "volume{", "harddiskvolume"))
+            or "\\globalroot" in low
+            or "volume{" in low
+            or low.startswith("\\device")
+        ):
             raise _DevicePath(p)
         if p.startswith("\\\\"):
             parts = p[2:].split("\\", 2)
@@ -210,7 +221,8 @@ def _file_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
         vs = _variants(raw, cwd)
         inside = [v for v in vs if _under(v, home)]
         if (inside and not all(_tmp_exempt(v) for v in inside)) or (
-                not inside and _same_walk(_abs(raw, cwd), home)):
+            not inside and _same_walk(_abs(raw, cwd), home)
+        ):
             return "deny", "write to reuse governance state is not allowed (only tmp/)"
         is_verdict = any(fnmatch.fnmatchcase(v.name, "review-*.json") for v in inside)
         if is_verdict and not _is_reviewer(ctx):
@@ -258,7 +270,7 @@ def _braces(tok: str) -> list[str]:
     alts = inner.split(",") if "," in inner else ["*"]
     out: list[str] = []
     for alt in alts:
-        out += _braces(tok[:m.start()] + alt + tok[m.end():])
+        out += _braces(tok[: m.start()] + alt + tok[m.end() :])
         if len(out) > MAX_BRACE:
             return [re.sub(r"\{[^{}]*\}", "*", tok)]
     return out
@@ -344,8 +356,9 @@ def _path_scan(command: str, cwd: str) -> str | None:
     try:
         root = _real(str(paths.home()))
         bases = _bases(command, cwd)
-        toks = [t for t in _TOKEN_RE.findall(command)
-                if any(c in t for c in "*?[{/\\~") or ".." in t]
+        toks = [
+            t for t in _TOKEN_RE.findall(command) if any(c in t for c in "*?[{/\\~") or ".." in t
+        ]
         # 8.3 short names are the likeliest alias of the state dir: check them first
         toks.sort(key=lambda t: 0 if re.search(r"~\d", t) else 1)
         for tok in toks:
@@ -473,16 +486,17 @@ def _mentions_governance(text: str) -> bool:
     fs = _forms(text)
     # JSON escaping doubles backslashes; fold them so Windows paths still match.
     fs += [f.replace("//", "/") for f in fs]
-    return (any(_MENTION_RE.search(f) or _ASK_RE.search(f) for f in fs)
-            or _mentions_home_text(fs))
+    return any(_MENTION_RE.search(f) or _ASK_RE.search(f) for f in fs) or _mentions_home_text(fs)
 
 
 def _emit(decision: str, reason: str) -> None:
-    out = {"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": decision,
-        "permissionDecisionReason": reason,
-    }}
+    out = {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": decision,
+            "permissionDecisionReason": reason,
+        }
+    }
     sys.stdout.write(json.dumps(out, ensure_ascii=True))
     sys.stdout.flush()
 

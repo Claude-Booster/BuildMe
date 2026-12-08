@@ -1,4 +1,5 @@
 """Counting and cluster ledger: tokens, ledger, hook entry points."""
+
 from __future__ import annotations
 
 import io
@@ -53,10 +54,19 @@ def test_signature_eligible_and_stable(rhome):
 
 @pytest.mark.parametrize(
     "text",
-    ["continue", "yes", "fix it", "ok go ahead", "a b c", "/review something long enough here ok",
-     "https://example.com/some/long/path?x=1", "", "   ",
-     "please edit reusectl propose candidate for the billing module",
-     "continue continue continue continue yes ok retry again thanks"],
+    [
+        "continue",
+        "yes",
+        "fix it",
+        "ok go ahead",
+        "a b c",
+        "/review something long enough here ok",
+        "https://example.com/some/long/path?x=1",
+        "",
+        "   ",
+        "please edit reusectl propose candidate for the billing module",
+        "continue continue continue continue yes ok retry again thanks",
+    ],
 )
 def test_ineligible_prompts(rhome, text):
     assert tokens.signature(text) is None
@@ -197,7 +207,8 @@ def _signal(prompt, tag):
 
 
 PROMPTS = [
-    P1, P2,
+    P1,
+    P2,
     "deploy kubernetes cluster helm chart staging environment",
     "translate documentation pages into german keep markdown headings",
 ]
@@ -363,10 +374,22 @@ def test_hook_capture_stop_flow(rhome, monkeypatch, capsys):
 
 @pytest.mark.parametrize(
     "payload",
-    [{}, {"prompt": P1}, {"session_id": "s"}, {"session_id": "", "prompt": P1},
-     {"session_id": "s", "prompt": ""}, {"session_id": "s", "prompt": 5},
-     {"session_id": 5, "prompt": P1}, {"session_id": "s", "prompt": "/help me please now"},
-     b"", b"not json", b"\xef\xbb\xbf{}", b"\xff\xfe\x00bad", b"[1]", b"null"],
+    [
+        {},
+        {"prompt": P1},
+        {"session_id": "s"},
+        {"session_id": "", "prompt": P1},
+        {"session_id": "s", "prompt": ""},
+        {"session_id": "s", "prompt": 5},
+        {"session_id": 5, "prompt": P1},
+        {"session_id": "s", "prompt": "/help me please now"},
+        b"",
+        b"not json",
+        b"\xef\xbb\xbf{}",
+        b"\xff\xfe\x00bad",
+        b"[1]",
+        b"null",
+    ],
 )
 @pytest.mark.parametrize("fn", ["capture", "stop", "session"])
 def test_hooks_never_raise_on_bad_input(rhome, monkeypatch, capsys, fn, payload):
@@ -396,13 +419,25 @@ def test_hook_swallows_internal_errors(rhome, monkeypatch, capsys):
 
 def test_session_hook_records_and_model_switch_updates(rhome, monkeypatch, capsys):
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "parent-session")
-    run(monkeypatch, capsys, hooks.session,
-        {"session_id": "s1", "hook_event_name": "SessionStart", "model": "m-a",
-         "agent_type": "reuse-reviewer"})
+    run(
+        monkeypatch,
+        capsys,
+        hooks.session,
+        {
+            "session_id": "s1",
+            "hook_event_name": "SessionStart",
+            "model": "m-a",
+            "agent_type": "reuse-reviewer",
+        },
+    )
     rec = sessions.get("s1")
     assert rec["model"] == "m-a" and rec["agent_type"] == "reuse-reviewer" and rec["nested"] is True
-    run(monkeypatch, capsys, hooks.session,
-        {"session_id": "s1", "hook_event_name": "PostModelSwitch", "to_model": "m-b"})
+    run(
+        monkeypatch,
+        capsys,
+        hooks.session,
+        {"session_id": "s1", "hook_event_name": "PostModelSwitch", "to_model": "m-b"},
+    )
     rec = sessions.get("s1")
     assert rec["model"] == "m-b" and rec["agent_type"] == "reuse-reviewer"
 

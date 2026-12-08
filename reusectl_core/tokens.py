@@ -1,4 +1,5 @@
 """Prompt -> salted token-hash signature, and Jaccard similarity."""
+
 from __future__ import annotations
 
 import hashlib

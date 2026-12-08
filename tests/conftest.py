@@ -1,4 +1,5 @@
 """Shared fixtures: isolated state home and subprocess hook runner."""
+
 from __future__ import annotations
 
 import json

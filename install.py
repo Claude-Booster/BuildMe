@@ -10,6 +10,7 @@ open), and a crash there is repaired by simply re-running the installer.
 Stdlib only. Idempotent; backs up before writing; refuses (writes nothing) on an
 unparsable settings.json, a foreign same-named skill/agent or malformed CLAUDE.md markers.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -308,7 +309,7 @@ def _split_marked(text: str) -> tuple[int, int] | None:
     if nb != 1 or ne != 1 or text.index(BEGIN) > text.index(END):
         raise Refusal("CLAUDE.md has mismatched buildme markers; refusing to modify it")
     return text.index(BEGIN), text.index(END) + len(END) + (
-        1 if text[text.index(END) + len(END):].startswith("\n") else 0
+        1 if text[text.index(END) + len(END) :].startswith("\n") else 0
     )
 
 
@@ -339,8 +340,10 @@ def _plan_claude_md(ctx: Ctx, cmd: str, manifest: dict) -> tuple[str, str, bool]
     span = _split_marked(text)
     if span:
         prefix = manifest.get("claude_md_prefix", "")
-        return text[: span[0]] + region + text[span[1]:], prefix, manifest.get(
-            "claude_md_existed", existed
+        return (
+            text[: span[0]] + region + text[span[1] :],
+            prefix,
+            manifest.get("claude_md_existed", existed),
         )
     prefix = ""
     if text:
@@ -473,13 +476,18 @@ def uninstall(ctx: Ctx, dry: bool) -> list[str]:
     if raw is not None:
         obj, _ = _parse_settings(ctx)
         orig = _read(ctx.meta / "settings.orig")
-        if manifest and manifest.get("restorable", True) and (
-            _sha(raw) == manifest.get("settings_orig_sha")
+        if (
+            manifest
+            and manifest.get("restorable", True)
+            and (_sha(raw) == manifest.get("settings_orig_sha"))
         ):
             new_settings_b = raw  # never modified by us (crashed before the write)
-        elif manifest and manifest.get("restorable", True) and (
-            _sha(raw) == manifest.get("settings_written_sha")
-        ) and (orig is not None or not manifest.get("settings_existed", True)):
+        elif (
+            manifest
+            and manifest.get("restorable", True)
+            and (_sha(raw) == manifest.get("settings_written_sha"))
+            and (orig is not None or not manifest.get("settings_existed", True))
+        ):
             if orig is None:
                 delete_settings = True
             new_settings_b = orig
@@ -510,7 +518,7 @@ def uninstall(ctx: Ctx, dry: bool) -> list[str]:
             prefix = manifest.get("claude_md_prefix", "")
             if prefix and text[:start].endswith(prefix):
                 start -= len(prefix)
-            new_md = text[:start] + text[span[1]:]
+            new_md = text[:start] + text[span[1] :]
             md_delete = not new_md and not manifest.get("claude_md_existed", True)
             cmd_actions.append(f"restore {ctx.claude_md}")
     # assets (only if managed)

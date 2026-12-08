@@ -1,4 +1,5 @@
 """Cross-process state lock (released by the OS if the holder dies)."""
+
 from __future__ import annotations
 
 import contextlib

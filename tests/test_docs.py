@@ -1,4 +1,5 @@
 """Static checks for README, docs and SVG graphics."""
+
 import re
 import xml.dom.minidom
 from pathlib import Path
@@ -72,7 +73,7 @@ def test_svgs_have_description():
 
 def test_reduced_motion_disables_animation():
     text = (ROOT / "docs" / "img" / "lifecycle.svg").read_text(encoding="utf-8")
-    block = text[text.index("prefers-reduced-motion"):]
+    block = text[text.index("prefers-reduced-motion") :]
     assert "animation:none" in block
 
 

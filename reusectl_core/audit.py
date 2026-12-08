@@ -1,4 +1,5 @@
 """Hash-chained audit log (change detection, not tamper-proof)."""
+
 from __future__ import annotations
 
 import hashlib
@@ -16,9 +17,7 @@ GENESIS = "0" * 64
 
 
 def _digest(prev: str, body: dict) -> str:
-    blob = json.dumps(
-        body, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
-    )
+    blob = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
     return hashlib.sha256((prev + blob).encode("utf-8")).hexdigest()
 
 
@@ -41,9 +40,7 @@ def append(event: str, **kw) -> None:
             except (ValueError, KeyError, TypeError):
                 prev = GENESIS
         # normalise through JSON so the hashed body equals what verify() re-reads
-        body = json.loads(
-            json.dumps({"ts": time.time(), "event": event, "data": kw}, default=str)
-        )
+        body = json.loads(json.dumps({"ts": time.time(), "event": event, "data": kw}, default=str))
         rec = {**body, "prev": prev, "hash": _digest(prev, body)}
         with open(paths.home() / LOG, "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")

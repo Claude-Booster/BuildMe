@@ -1,4 +1,5 @@
 """Static checks on the shipped assets (self-contained; stdlib only)."""
+
 import re
 from pathlib import Path
 
@@ -7,8 +8,16 @@ SKILL = ASSETS / "skills" / "reuse-candidate" / "SKILL.md"
 AGENT = ASSETS / "agents" / "reuse-reviewer.md"
 BLOCK = ASSETS / "claude-md-block.md"
 
-SKILL_FIELDS = {"name", "description", "allowed-tools", "argument-hint",
-                "disable-model-invocation", "user-invocable", "model", "effort"}
+SKILL_FIELDS = {
+    "name",
+    "description",
+    "allowed-tools",
+    "argument-hint",
+    "disable-model-invocation",
+    "user-invocable",
+    "model",
+    "effort",
+}
 AGENT_FIELDS = {"name", "description", "tools", "disallowedTools", "model", "effort"}
 DEFAULTS = {"disable-model-invocation": "false", "user-invocable": "true"}
 
@@ -94,8 +103,10 @@ def test_claude_block():
 
 
 def test_inline_commands_have_no_shell_metachars():
-    expected = {SKILL: {"inventory", "status", "propose", "decline"},
-                AGENT: {"inventory", "hash", "review"}}
+    expected = {
+        SKILL: {"inventory", "status", "propose", "decline"},
+        AGENT: {"inventory", "hash", "review"},
+    }
     for p in (SKILL, AGENT):
         _, body = parse(p)
         assert body.count("`") % 2 == 0, p

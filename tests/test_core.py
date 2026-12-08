@@ -1,4 +1,5 @@
 """Tests for reusectl_core primitives."""
+
 from __future__ import annotations
 
 import io as stdio

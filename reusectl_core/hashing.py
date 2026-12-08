@@ -1,4 +1,5 @@
 """Deterministic tree hash; symlinks rejected."""
+
 from __future__ import annotations
 
 import hashlib

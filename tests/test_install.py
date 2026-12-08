@@ -1,4 +1,5 @@
 """Installer tests: always a temp --home and a tiny fake launcher/package source tree."""
+
 from __future__ import annotations
 
 import json
@@ -273,7 +274,10 @@ def test_path_with_spaces_and_unicode(env):
     hook = settings(user)["hooks"]["Stop"][0]["hooks"][0]
     assert Path(hook["args"][0]).exists()
     out = subprocess.run(
-        [hook["command"], hook["args"][0], "x"], capture_output=True, text=True, timeout=30,
+        [hook["command"], hook["args"][0], "x"],
+        capture_output=True,
+        text=True,
+        timeout=30,
         stdin=subprocess.DEVNULL,
     )
     assert out.stdout.strip() == "launcher"
@@ -330,9 +334,19 @@ def test_hooks_include_post_model_switch(env):
 def test_cli_subprocess_dry_run(env):
     user, src = env
     proc = subprocess.run(
-        [sys.executable, str(ROOT / "install.py"), "--home", str(user), "--src", str(src),
-         "--dry-run"],
-        capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+        [
+            sys.executable,
+            str(ROOT / "install.py"),
+            "--home",
+            str(user),
+            "--src",
+            str(src),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 0 and "would" in proc.stdout
     assert not (user / ".claude-reuse").exists()

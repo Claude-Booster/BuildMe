@@ -1,4 +1,5 @@
 """Path helpers: state home, allowlist containment, launcher command."""
+
 from __future__ import annotations
 
 import os

@@ -5,6 +5,7 @@ idle for 90 days is pruned (unless signaled/candidate), so the same task recurri
 starts a fresh cluster and can signal again. Read failures (OSError) propagate and skip the
 turn; only unparsable or wrongly shaped files are quarantined.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -91,9 +92,7 @@ def _maintain(led: dict, now: float) -> None:
         for k, c in led["clusters"].items()
         if c["state"] in OPEN_STATES or now - c.get("last_ts", now) < PRUNE_IDLE
     }
-    led["pending"] = {
-        k: v for k, v in led["pending"].items() if now - v.get("ts", 0) < PENDING_TTL
-    }
+    led["pending"] = {k: v for k, v in led["pending"].items() if now - v.get("ts", 0) < PENDING_TTL}
 
 
 def record_capture(session: str, ws: str, sig) -> None:
@@ -132,8 +131,13 @@ def _count(led: dict, pend: dict, now: float) -> str | None:
     if best is None:
         best = "c-" + hashlib.sha256(",".join(sig).encode()).hexdigest()[:10]
         led["clusters"][best] = {
-            "sig": sig, "state": "counting", "count": 0, "events": [],
-            "first_ts": now, "last_ts": now, "cooldown_until": 0,
+            "sig": sig,
+            "state": "counting",
+            "count": 0,
+            "events": [],
+            "first_ts": now,
+            "last_ts": now,
+            "cooldown_until": 0,
         }
     c = led["clusters"][best]
     c["count"] += 1

@@ -1,4 +1,5 @@
 """Guard hook: decide() per tool, attestation, fail-closed, output schema."""
+
 from __future__ import annotations
 
 import io
@@ -51,10 +52,20 @@ def rcmd(sub_args):
 # ---------------- file tools: deny under REUSE_HOME ----------------
 
 DENY_REL = [
-    "state/candidates.json", "state", "state/attest/x.json", "state/attest",
-    "candidates/c1/manifest.json", "candidates/c1/review.json", "audit/audit.log",
-    "audit", "backups/b1/x", "bin/reusectl.py", "bin", "staging/c1/SKILL.md",
-    "salt", "tmp",
+    "state/candidates.json",
+    "state",
+    "state/attest/x.json",
+    "state/attest",
+    "candidates/c1/manifest.json",
+    "candidates/c1/review.json",
+    "audit/audit.log",
+    "audit",
+    "backups/b1/x",
+    "bin/reusectl.py",
+    "bin",
+    "staging/c1/SKILL.md",
+    "salt",
+    "tmp",
 ]
 
 
@@ -123,8 +134,11 @@ def _symlink(link, target):
         pass
     if os.name == "nt":  # directory junction: no privilege needed, same resolve behaviour
         try:
-            r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                               stdin=subprocess.DEVNULL, capture_output=True)
+            r = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+            )
         except OSError:
             r = None
         if r is not None and r.returncode == 0:
@@ -157,9 +171,11 @@ def test_symlink_into_global_skills_asks(rhome, tmp_path, ctx):
 
 # ---------------- file tools: ask ----------------
 
+
 @pytest.mark.parametrize("tool", FILE_TOOLS)
 @pytest.mark.parametrize(
-    "sub", ["skills/new/SKILL.md", "agents/a.md", "rules/r.md", "commands/c.md"])
+    "sub", ["skills/new/SKILL.md", "agents/a.md", "rules/r.md", "commands/c.md"]
+)
 def test_global_asset_dirs_ask(rhome, ctx, tool, sub):
     assert fdec(tool, Path.home() / ".claude" / sub, ctx)[0] == "ask"
 
@@ -181,11 +197,22 @@ def test_benign_file_write_no_decision(rhome, ws, ctx):
 
 # ---------------- malformed input ----------------
 
+
 @pytest.mark.parametrize("tool", FILE_TOOLS + ["Bash", "PowerShell"])
-@pytest.mark.parametrize("bad", [
-    None, "str", ["a"], 5, {}, {"x": "y"}, {"file_path": 1, "command": 1},
-    {"file_path": "", "command": ""}, {"file_path": None, "command": None},
-])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        "str",
+        ["a"],
+        5,
+        {},
+        {"x": "y"},
+        {"file_path": 1, "command": 1},
+        {"file_path": "", "command": ""},
+        {"file_path": None, "command": None},
+    ],
+)
 def test_malformed_denied(rhome, ctx, tool, bad):
     assert guard.decide(tool, bad, ctx)[0] == "deny"
 
@@ -200,6 +227,7 @@ def test_unknown_tool_no_decision(rhome, ctx):
 
 # ---------------- shell: allowlist ----------------
 
+
 @pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
 @pytest.mark.parametrize("sub", ["status", "inventory", "propose", "review", "decline", "hash"])
 def test_allowlisted_no_decision(rhome, ws, ctx, tool, sub):
@@ -213,17 +241,45 @@ def test_powershell_call_operator_only_for_powershell(rhome, ctx):
     assert shdec("& " + rcmd("status x"), ctx, "Bash")[0] == "deny"
 
 
-@pytest.mark.parametrize("sub", ["approve", "promote", "rollback", "reject", "verify-audit",
-                                 "install", "statusx", "Status", "", "propose2"])
+@pytest.mark.parametrize(
+    "sub",
+    [
+        "approve",
+        "promote",
+        "rollback",
+        "reject",
+        "verify-audit",
+        "install",
+        "statusx",
+        "Status",
+        "",
+        "propose2",
+    ],
+)
 def test_human_and_unknown_subcommands_denied(rhome, ctx, sub):
     assert shdec(rcmd(f"{sub} abc"), ctx)[0] == "deny"
     assert shdec(rcmd(sub), ctx)[0] == "deny"
 
 
-@pytest.mark.parametrize("suffix", [
-    "; rm -rf x", " && promote c1", " | tee x", " > out", " `id`", " $(id)", " ${X}",
-    "\nrm x", "\r\nrm x", " (calc)", " < in", " \x0bx", " \u2028x", " $R",
-])
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "; rm -rf x",
+        " && promote c1",
+        " | tee x",
+        " > out",
+        " `id`",
+        " $(id)",
+        " ${X}",
+        "\nrm x",
+        "\r\nrm x",
+        " (calc)",
+        " < in",
+        " \x0bx",
+        " \u2028x",
+        " $R",
+    ],
+)
 def test_metachar_args_denied(rhome, ctx, suffix):
     assert shdec(rcmd("status x" + suffix), ctx)[0] == "deny"
     assert shdec(rcmd("status x" + suffix), ctx, "PowerShell")[0] == "deny"
@@ -245,37 +301,40 @@ def test_prefix_and_wrong_interpreter_denied(rhome, ctx):
     assert shdec(f"{sys.executable} {paths.launcher()} status", ctx)[0] == "deny"  # unquoted
 
 
-@pytest.mark.parametrize("cmd", [
-    "R=promote; {c} $R x",
-    "set R=promote & {c} %R%",
-    '{c} "pro"mote x',
-    "{c} 'promote' x",
-    "$env:R='promote'; {c} $env:R",
-    "cd {bin} && ./reusectl.py promote x",
-    "cd {bin} && python reusectl.py approve x",
-    'python -c "import reusectl"',
-    'python -c "import reusectl_core.lifecycle as l; l.promote(1)"',
-    "python -m reusectl_core promote x",
-    "python -m reusectl_core",
-    "cat reusectl_core/lifecycle.py",
-    "reu\"\"sectl",
-    "r''eusectl promote",
-    "r`eusectl promote",
-    "echo $REUSE_HOME",
-    "echo %REUSE_HOME%",
-    "ls ~/.claude-reuse/state",
-    "cat $HOME/.claude-reuse/audit/a.log",
-    "rm -rf ~/.claude-reuse",
-    "echo {home}\\state",
-    "type {home}/state/candidates.json",
-    "echo x > {home}/state/candidates.json",
-    "cp x {home}/tmp/y",
-    "echo x > {home}/state/../state/z",
-    "cd {home} && ls",
-    "cd {bin} && ls",
-    "cat {home}/state/attest/*",
-    "--dir={home}/state",
-])
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "R=promote; {c} $R x",
+        "set R=promote & {c} %R%",
+        '{c} "pro"mote x',
+        "{c} 'promote' x",
+        "$env:R='promote'; {c} $env:R",
+        "cd {bin} && ./reusectl.py promote x",
+        "cd {bin} && python reusectl.py approve x",
+        'python -c "import reusectl"',
+        'python -c "import reusectl_core.lifecycle as l; l.promote(1)"',
+        "python -m reusectl_core promote x",
+        "python -m reusectl_core",
+        "cat reusectl_core/lifecycle.py",
+        'reu""sectl',
+        "r''eusectl promote",
+        "r`eusectl promote",
+        "echo $REUSE_HOME",
+        "echo %REUSE_HOME%",
+        "ls ~/.claude-reuse/state",
+        "cat $HOME/.claude-reuse/audit/a.log",
+        "rm -rf ~/.claude-reuse",
+        "echo {home}\\state",
+        "type {home}/state/candidates.json",
+        "echo x > {home}/state/candidates.json",
+        "cp x {home}/tmp/y",
+        "echo x > {home}/state/../state/z",
+        "cd {home} && ls",
+        "cd {bin} && ls",
+        "cat {home}/state/attest/*",
+        "--dir={home}/state",
+    ],
+)
 def test_bash_deny_cases(rhome, ctx, cmd):
     cmd = cmd.format(c=paths.reusectl_cmd(), bin=rhome / "bin", home=rhome)
     assert shdec(cmd, ctx)[0] == "deny", cmd
@@ -288,13 +347,16 @@ def test_home_relative_token_with_cwd_denied(rhome):
     assert shdec("ls ../reuse/state", {**CTX, "cwd": str(rhome / "tmp")})[0] == "deny"
 
 
-@pytest.mark.parametrize("cmd", [
-    'claude --agent reuse-reviewer --model opus -p "review c1"',
-    "claude -p x --agent=reuse-reviewer",
-    "claude.exe --agent reuse-reviewer",
-    'cl"aude" --agent reuse-reviewer',
-    "npx claude --agent REUSE-REVIEWER",
-])
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'claude --agent reuse-reviewer --model opus -p "review c1"',
+        "claude -p x --agent=reuse-reviewer",
+        "claude.exe --agent reuse-reviewer",
+        'cl"aude" --agent reuse-reviewer',
+        "npx claude --agent REUSE-REVIEWER",
+    ],
+)
 def test_claude_reviewer_launch_denied(rhome, ctx, cmd):
     assert shdec(cmd, ctx)[0] == "deny"
     assert shdec(cmd, ctx, "PowerShell")[0] == "deny"
@@ -306,34 +368,48 @@ def test_claude_without_reviewer_ok(rhome, ctx):
 
 # ---------------- shell: ask ----------------
 
+
 @pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
-@pytest.mark.parametrize("cmd", [
-    "cp x ~/.claude/skills/",
-    "cp x ~/.claude/agents/a.md",
-    "echo y > ~/.claude/rules/r.md",
-    "mv x ~/.claude/commands/c.md",
-    "cp x .claude/skills/new/",
-    "echo hi >> CLAUDE.md",
-    "sed -i s/a/b/ settings.json",
-    "Copy-Item x $HOME\\.claude\\skills\\x",
-    "cp x /tmp/ws/.claude/agents",
-    "echo > 'CLAUDE.md'",
-    "cp x C:\\Users\\a\\.claude\\skills\\x",
-])
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cp x ~/.claude/skills/",
+        "cp x ~/.claude/agents/a.md",
+        "echo y > ~/.claude/rules/r.md",
+        "mv x ~/.claude/commands/c.md",
+        "cp x .claude/skills/new/",
+        "echo hi >> CLAUDE.md",
+        "sed -i s/a/b/ settings.json",
+        "Copy-Item x $HOME\\.claude\\skills\\x",
+        "cp x /tmp/ws/.claude/agents",
+        "echo > 'CLAUDE.md'",
+        "cp x C:\\Users\\a\\.claude\\skills\\x",
+    ],
+)
 def test_bash_ask_cases(rhome, ctx, tool, cmd):
     assert shdec(cmd, ctx, tool)[0] == "ask", cmd
 
 
-@pytest.mark.parametrize("cmd", [
-    "ls", "git status", "python -m pytest -q", "echo hello", "cat README.md",
-    "git commit -m 'feat: x'", "npm run build", "Get-ChildItem src",
-])
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "ls",
+        "git status",
+        "python -m pytest -q",
+        "echo hello",
+        "cat README.md",
+        "git commit -m 'feat: x'",
+        "npm run build",
+        "Get-ChildItem src",
+    ],
+)
 def test_benign_no_decision(rhome, ctx, cmd):
     assert shdec(cmd, ctx) == (None, "")
     assert shdec(cmd, ctx, "PowerShell") == (None, "")
 
 
 # ---------------- attestation ----------------
+
 
 def _rec(key):
     return json.loads((paths.home() / f"state/attest/{key}.json").read_text(encoding="utf-8"))
@@ -364,14 +440,18 @@ def test_attest_for_review_and_sha_matches_argv(rhome, ctx):
 def test_no_attest_for_other_allowed_subs(rhome, ctx, sub):
     assert shdec(rcmd(f"{sub} c1"), ctx) == (None, "")
     assert not (paths.home() / "state" / "attest").exists() or not list(
-        (paths.home() / "state" / "attest").glob("*.json"))
+        (paths.home() / "state" / "attest").glob("*.json")
+    )
 
 
 @pytest.mark.parametrize("cmd", ["review c1; ls", "review c1 $X"])
 def test_no_attest_for_denied(rhome, ctx, cmd):
     assert shdec(rcmd(cmd), ctx)[0] == "deny"
-    assert not list((paths.home() / "state" / "attest").glob("*.json")) if (
-        paths.home() / "state" / "attest").exists() else True
+    assert (
+        not list((paths.home() / "state" / "attest").glob("*.json"))
+        if (paths.home() / "state" / "attest").exists()
+        else True
+    )
 
 
 def test_second_review_other_session_denied(rhome, ctx):
@@ -414,6 +494,7 @@ def test_unbalanced_quote_denied(rhome, ctx):
 def test_attest_write_failure_denied(rhome, ctx, monkeypatch):
     def boom(*a, **k):
         raise OSError("disk")
+
     monkeypatch.setattr(attest, "write", boom)
     assert shdec(rcmd("review c1 f"), ctx)[0] == "deny"
 
@@ -427,6 +508,7 @@ def test_model_cannot_write_attestation_via_any_tool(rhome, ctx):
 
 # ---------------- main(): schema, exit code, fail-closed ----------------
 
+
 def run_main(monkeypatch, capsys, payload):
     data = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
 
@@ -439,13 +521,18 @@ def run_main(monkeypatch, capsys, payload):
 
 
 def payload(tool, ti, **kw):
-    return {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": ti,
-            **{"session_id": "s1", "cwd": str(Path.cwd()), **kw}}
+    return {
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": ti,
+        **{"session_id": "s1", "cwd": str(Path.cwd()), **kw},
+    }
 
 
 def test_main_deny_schema(rhome, monkeypatch, capsys):
-    out = json.loads(run_main(monkeypatch, capsys,
-                              payload("Write", {"file_path": str(rhome / "state" / "x")})))
+    out = json.loads(
+        run_main(monkeypatch, capsys, payload("Write", {"file_path": str(rhome / "state" / "x")}))
+    )
     assert set(out) == {"hookSpecificOutput"}
     h = out["hookSpecificOutput"]
     assert set(h) == {"hookEventName", "permissionDecision", "permissionDecisionReason"}
@@ -455,8 +542,9 @@ def test_main_deny_schema(rhome, monkeypatch, capsys):
 
 
 def test_main_ask_schema(rhome, monkeypatch, capsys):
-    out = json.loads(run_main(monkeypatch, capsys,
-                              payload("Bash", {"command": "cp x ~/.claude/skills/"})))
+    out = json.loads(
+        run_main(monkeypatch, capsys, payload("Bash", {"command": "cp x ~/.claude/skills/"}))
+    )
     assert out["hookSpecificOutput"]["permissionDecision"] == "ask"
 
 
@@ -466,8 +554,14 @@ def test_main_no_decision_empty_output(rhome, monkeypatch, capsys):
 
 
 def test_main_passes_session_ctx_to_attestation(rhome, ws, monkeypatch, capsys):
-    p = payload("Bash", {"command": rcmd("review c9 f")}, session_id="S9",
-                agent_type="reuse-reviewer", agent_id="a1", cwd=str(ws))
+    p = payload(
+        "Bash",
+        {"command": rcmd("review c9 f")},
+        session_id="S9",
+        agent_type="reuse-reviewer",
+        agent_id="a1",
+        cwd=str(ws),
+    )
     assert run_main(monkeypatch, capsys, p) == ""
     rec = _rec(attest.key_for("review", "c9"))
     assert (rec["session_id"], rec["agent_type"], rec["agent_id"]) == ("S9", "reuse-reviewer", "a1")
@@ -479,19 +573,30 @@ def test_main_top_level_agent_fields_absent(rhome, ws, monkeypatch, capsys):
     assert _rec(attest.key_for("review", "c9"))["agent_id"] == ""
 
 
-@pytest.mark.parametrize("raw", [
-    b"", b"not json", b"[1,2]", b"\xff\xfe\x00garbage", b"null", b"{\"tool_name\": ",
-])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"not json",
+        b"[1,2]",
+        b"\xff\xfe\x00garbage",
+        b"null",
+        b'{"tool_name": ',
+    ],
+)
 def test_main_garbage_without_governance_silent(rhome, monkeypatch, capsys, raw):
     assert run_main(monkeypatch, capsys, raw) == ""
 
 
-@pytest.mark.parametrize("raw", [
-    b'{"tool_name":"Bash","tool_input":{"command":"promote reusectl x"',
-    b'not json but mentions reusectl promote',
-    b'\xff\xfe broken ~/.claude-reuse/state',
-    b'{"tool_name":"Write","tool_input":{"file_path":"CLAUDE.md"',
-])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"tool_name":"Bash","tool_input":{"command":"promote reusectl x"',
+        b"not json but mentions reusectl promote",
+        b"\xff\xfe broken ~/.claude-reuse/state",
+        b'{"tool_name":"Write","tool_input":{"file_path":"CLAUDE.md"',
+    ],
+)
 def test_main_garbage_with_governance_denies(rhome, monkeypatch, capsys, raw):
     out = json.loads(run_main(monkeypatch, capsys, raw))
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -500,9 +605,11 @@ def test_main_garbage_with_governance_denies(rhome, monkeypatch, capsys, raw):
 def test_main_internal_error_fails_closed_on_governance(rhome, monkeypatch, capsys):
     def boom(*a, **k):
         raise RuntimeError("bug")
+
     monkeypatch.setattr(guard, "decide", boom)
-    out = json.loads(run_main(monkeypatch, capsys,
-                              payload("Bash", {"command": rcmd("promote c1")})))
+    out = json.loads(
+        run_main(monkeypatch, capsys, payload("Bash", {"command": rcmd("promote c1")}))
+    )
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
     # benign input on internal error stays silent
     assert run_main(monkeypatch, capsys, payload("Bash", {"command": "ls"})) == ""
@@ -511,6 +618,7 @@ def test_main_internal_error_fails_closed_on_governance(rhome, monkeypatch, caps
 def test_main_internal_error_windows_json_escaped_home(rhome, monkeypatch, capsys):
     def boom(*a, **k):
         raise RuntimeError("bug")
+
     monkeypatch.setattr(guard, "decide", boom)
     p = payload("Write", {"file_path": str(rhome / "state" / "x")})
     out = json.loads(run_main(monkeypatch, capsys, p))
@@ -535,18 +643,26 @@ def test_main_unicode_home(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("REUSE_HOME", str(home))
     monkeypatch.setenv("HOME", str(tmp_path / "Zoë Ng"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "Zoë Ng"))
-    out = json.loads(run_main(monkeypatch, capsys,
-                              payload("Write", {"file_path": str(home / "state" / "x")})))
+    out = json.loads(
+        run_main(monkeypatch, capsys, payload("Write", {"file_path": str(home / "state" / "x")}))
+    )
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert run_main(monkeypatch, capsys, payload("Bash", {"command": rcmd("status")})) == ""
 
 
 # ---------------- subprocess entry ----------------
 
+
 def _sub(payload_obj, env):
     code = "from reusectl_core import guard; guard.main()"
-    p = subprocess.run([sys.executable, "-c", code], input=json.dumps(payload_obj).encode(),
-                       capture_output=True, env=env, cwd=ROOT, timeout=60)
+    p = subprocess.run(
+        [sys.executable, "-c", code],
+        input=json.dumps(payload_obj).encode(),
+        capture_output=True,
+        env=env,
+        cwd=ROOT,
+        timeout=60,
+    )
     return p.returncode, p.stdout.decode("utf-8"), p.stderr.decode("utf-8")
 
 
@@ -563,8 +679,10 @@ def test_subprocess_exit_zero_and_schema(rhome):
 
 # ---------------- verdict-file binding and review-*.json writer restriction ----------------
 
+
 def _sha(b):
     import hashlib
+
     return hashlib.sha256(b).hexdigest()
 
 
@@ -595,6 +713,7 @@ def test_unreadable_verdict_denied_no_attestation(rhome, ws, ctx, cmd):
 @pytest.fixture
 def reviewer(rhome):
     from reusectl_core import sessions
+
     sessions.put("rev", {"model": "m", "agent_type": "reuse-reviewer", "nested": False, "ts": 1})
     sessions.put("cre", {"model": "m", "agent_type": "", "nested": False, "ts": 1})
 
@@ -625,6 +744,7 @@ def test_shell_review_json_write_denied_for_all(rhome, reviewer, ctx, tool):
 
 
 # ---------------- Opus gate fixes: C1 escapes/globs, C2 device paths, I1, I2 ----------------
+
 
 @pytest.fixture
 def gclaude(rhome):
@@ -671,16 +791,19 @@ def test_c1_escape_glob_ask(rhome, gclaude, ctx, tool, cmd):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows device and share aliases")
-@pytest.mark.parametrize("fmt", [
-    "//?/{h}/state/x",
-    "\\\\?\\{h}\\state\\x",
-    "\\\\.\\{h}\\state\\x",
-    "\\\\?\\GLOBALROOT\\??\\{h}\\state\\x",
-    "\\\\?\\Volume{{1234}}\\state\\x",
-    "\\\\localhost\\{d}$\\{r}\\state\\x",
-    "\\\\127.0.0.1\\{d}$\\{r}\\state\\x",
-    "\\\\?\\UNC\\localhost\\{d}$\\{r}\\state\\x",
-])
+@pytest.mark.parametrize(
+    "fmt",
+    [
+        "//?/{h}/state/x",
+        "\\\\?\\{h}\\state\\x",
+        "\\\\.\\{h}\\state\\x",
+        "\\\\?\\GLOBALROOT\\??\\{h}\\state\\x",
+        "\\\\?\\Volume{{1234}}\\state\\x",
+        "\\\\localhost\\{d}$\\{r}\\state\\x",
+        "\\\\127.0.0.1\\{d}$\\{r}\\state\\x",
+        "\\\\?\\UNC\\localhost\\{d}$\\{r}\\state\\x",
+    ],
+)
 def test_c2_device_path_aliases(rhome, ctx, fmt):
     h = str(rhome)
     p = fmt.format(h=h, d=h[0], r=h[3:])
@@ -728,6 +851,7 @@ def test_filler_words_not_counted(rhome, ctx):
 def test_minor_json_unicode_escape_scan(rhome, monkeypatch, capsys):
     def boom(*a, **k):
         raise RuntimeError("bug")
+
     monkeypatch.setattr(guard, "decide", boom)
     raw = b'{"tool_name":"Bash","tool_input":{"command":"cat ~/\\u002eclaude-reuse/x"}}'
     out = json.loads(run_main(monkeypatch, capsys, raw))
@@ -784,6 +908,7 @@ def test_i2_hooks_guard_normal_path_passes_stdin(rhome, monkeypatch, capsys):
 
 # ---------------- re-gate: budget, braces, hidden entries, cd, over-denial ----------------
 
+
 @pytest.fixture
 def creuse(tmp_path, monkeypatch):
     """Real-looking layout: REUSE_HOME is ~/.claude-reuse (name matters for wildcards)."""
@@ -804,22 +929,25 @@ def _cctx(user):
 
 
 @pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
-@pytest.mark.parametrize("cmd", [
-    "cat ~/.cl{a,b}ude-reuse/state/x",
-    "cat ~/.cl{au,x}de-r{e,x}use/state/x",
-    "cat ~/.{claude,other}-reuse/state/x",
-    "cat ~/*/state/candidates.json",
-    "cat ~/.*/state/candidates.json",
-    "cat ~/.c*/state/candidates.json",
-    "cat ~/?claude-reuse/state/x".replace("?claude", ".claud?"),
-    "cd ~ && cat .c*/state/candidates.json",
-    "cd ~; cat .c?aude-reuse/state/candidates.json",
-    "pushd ~ && cat .c*/state/candidates.json",
-    "Set-Location ~; cat .c*\\state\\candidates.json",
-    "sl ~; cat .c*\\state\\candidates.json",
-    'cd "~" && cat ".c*/state/candidates.json"',
-    "cat .c*/state/candidates.json",  # payload cwd is the home dir
-])
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cat ~/.cl{a,b}ude-reuse/state/x",
+        "cat ~/.cl{au,x}de-r{e,x}use/state/x",
+        "cat ~/.{claude,other}-reuse/state/x",
+        "cat ~/*/state/candidates.json",
+        "cat ~/.*/state/candidates.json",
+        "cat ~/.c*/state/candidates.json",
+        "cat ~/?claude-reuse/state/x".replace("?claude", ".claud?"),
+        "cd ~ && cat .c*/state/candidates.json",
+        "cd ~; cat .c?aude-reuse/state/candidates.json",
+        "pushd ~ && cat .c*/state/candidates.json",
+        "Set-Location ~; cat .c*\\state\\candidates.json",
+        "sl ~; cat .c*\\state\\candidates.json",
+        'cd "~" && cat ".c*/state/candidates.json"',
+        "cat .c*/state/candidates.json",  # payload cwd is the home dir
+    ],
+)
 def test_regate_wildcards_braces_hidden_cd(creuse, tool, cmd):
     assert shdec(cmd, _cctx(creuse), tool)[0] == "deny", cmd
 
@@ -838,10 +966,14 @@ def test_regate_glob_to_asset_dir_ask_with_cd(creuse):
     assert shdec("cp x ~/.cl{a,b}ude/skills/x", _cctx(creuse))[0] == "ask"
 
 
-@pytest.mark.parametrize("cmd", [
-    "npm install claude-relay", "pip install claude-reader claude-review",
-    "git commit -m 'bump claude-reviewer'",
-])
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "npm install claude-relay",
+        "pip install claude-reader claude-review",
+        "git commit -m 'bump claude-reviewer'",
+    ],
+)
 def test_regate_claude_re_prefix_not_overdenied(rhome, ctx, cmd):
     assert shdec(cmd, ctx) == (None, "")
 
@@ -884,6 +1016,7 @@ def test_regate_padding_cannot_hide_state_write(creuse):
 
 
 # ---------------- re-gate 3: non-wildcard work is inside the budget ----------------
+
 
 def _deep(n, depth):
     return " ".join("C:/" + "/".join(["d"] * depth) + f"/x{i}" for i in range(n))
