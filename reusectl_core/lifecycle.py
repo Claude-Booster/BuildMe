@@ -253,7 +253,10 @@ def _resolve_target(m: dict) -> Path:
         raise LifecycleError("protected target name")
     root = _allowed_root(m, ws)
     if _nk(root) != os.path.normcase(str(root)):
-        raise LifecycleError(f"allowlisted directory is or is under a symlink/junction: {root}")
+        raise LifecycleError(
+            f"allowlisted directory is or is under a symlink/junction: {root}; "
+            "link individual skill/agent folders into it instead of linking the whole folder"
+        )
     if _nk(p.parent) != _nk(root):
         raise LifecycleError(f"target is not directly inside an allowlisted directory ({root})")
     return root / expected
@@ -830,10 +833,8 @@ def reject(cid: str, reason: str) -> None:
     with state_lock():
         rec = _get(cid)
         _require_state(rec, "reject")
-        was_open = rec["status"] in OPEN
         _commit(cid, "reject", "rejected", reject_reason=reason.strip())
-        if was_open:  # a stale needs-revision candidate must not disturb the cluster
-            _reset_cluster(rec["cluster"], cid)
+        _reset_cluster(rec["cluster"], cid)  # skipped while another candidate is open
         audit.append("rejected", id=cid, reason=reason.strip())
     print(f"rejected {cid}.")
 

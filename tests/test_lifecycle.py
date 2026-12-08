@@ -1291,9 +1291,6 @@ def test_reject_from_allowed_states(env, stage):
     lifecycle.reject(cid, "not needed")
     rec = env.rec(cid)
     assert rec["status"] == "rejected" and rec["reject_reason"] == "not needed"
-    if stage == "needs-revision":  # already closed: cluster was reset when it was revised
-        assert env.ledger.calls[-1] == ("c1", "signaled", False)
-        return
     assert env.ledger.calls[-1] == ("c1", "counting", True)
     assert env.ledger.clusters["c1"]["cooldown_until"] > time.time()
 
@@ -1659,6 +1656,21 @@ def test_reject_stale_needs_revision_leaves_cluster_alone(env):
     assert env.rec(a)["status"] == "rejected" and env.rec(b)["status"] == "inactive"
     assert env.ledger.calls == calls_before
     assert env.ledger.clusters["c1"]["state"] == "candidate"
+
+
+def test_reject_stale_needs_revision_without_other_open_resets_cluster(env):
+    a = env.propose("one", "skill")
+    env.review(a, "revise")
+    env.last_cid = a
+    lifecycle.reject(a, "stale")
+    assert env.ledger.calls[-1] == ("c1", "counting", True)
+    assert env.ledger.clusters["c1"]["cooldown_until"] > time.time()
+
+
+def test_junction_message_suggests_linking_individual_folders(env):
+    mkjunction(env.tmp / "elsewhere", env.ws / ".claude" / "skills")
+    with pytest.raises(LifecycleError, match="link individual skill/agent folders"):
+        env.propose("demo", "skill")
 
 
 def test_reject_open_candidate_resets_cluster_even_with_stale_closed_one(env):
