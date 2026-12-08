@@ -54,6 +54,8 @@ Hooks (installed by `install.py`, exec form `command=<sys.executable>`, `args=[<
 
 **Human commands** (`approve`, `promote`, `rollback`, `reject`): require TTY (documented speed bump), re-verify all hashes, show absolute target + file list + hash, plus creator and reviewer `session_id`, `agent_type`, model, `nested` flag and timestamps, before confirmation, handle EOF. `verify-audit` checks the chain (change detection, not tamper-proof). New `hash <id>` replaces the reviewer's `python -c import`.
 
+**Rejection & verdict integrity.** `reject` keeps the candidate under `candidates/<id>` with status `rejected` (candidates.json is the sole authority; nothing is moved to `rejected/`). The guard records `verdict_sha` (sha256 of the review verdict file bytes) in the attestation; `review()` takes the bytes read once, checks them against it, and binds it into `review_hash`; only a recorded `reuse-reviewer` session may write `tmp/review-*.json`. Target roots must not be links/junctions (realpath(root) == root).
+
 **Concurrency.** OS lock (`fcntl.flock` / `msvcrt.locking`) on `locks/state.lock`; no stale-lock logic. Salt created with `O_CREAT|O_EXCL` under lock. All state, manifest and audit writes under the lock; `os.replace` retries on Windows `PermissionError`. Corrupt `ledger.json` → quarantine and continue.
 
 **Targets detail.** Agent and rule payloads are exactly one `.md` installed as a file. `needs-revision` closes the candidate; a new `propose` for the cluster is then allowed. `reject` also allowed from `approved`. Plugin collision scan covers `~/.claude/plugins/**/{skills,agents,commands}`.
