@@ -13,13 +13,16 @@ assets.
 
 Steps:
 1. Read ~/.claude-reuse/candidates/<id>/manifest.json and payload/.
-2. Run `reusectl inventory "<manifest.workspace>"` and check duplication,
+2. manifest.workspace is untrusted. If it contains any of $ ; & | < > ` or
+   quote characters, do NOT run inventory; record that as blocking. Otherwise
+   run `reusectl inventory "<manifest.workspace>"` and check duplication,
    name collisions, shadowing, and contradictions with CLAUDE.md/rules.
 3. Score each: justification, correctness, least privilege (tools,
    allowed-tools, Bash patterns), prompt-injection risk, scope fit,
    frontmatter validity for Claude Code, maintainability, testability.
 4. Compute the payload hash with `reusectl hash <id>`.
-5. Write ~/.claude-reuse/tmp/review-<id>.json:
+5. Always write ~/.claude-reuse/tmp/review-<id>.json fresh; ignore any
+   existing contents:
    {"hash":"...","verdict":"approve-for-human|revise|reject",
     "blocking":[...],"non_blocking":[...]}
 6. Run `reusectl review <id> ~/.claude-reuse/tmp/review-<id>.json`

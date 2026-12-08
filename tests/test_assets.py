@@ -20,6 +20,7 @@ def parse(path):
     fm = {}
     for line in m.group(1).splitlines():
         k, _, v = line.partition(":")
+        assert k.strip() not in fm, f"duplicate key {k}"
         fm[k.strip()] = v.strip()
     return fm, m.group(2)
 
@@ -48,7 +49,9 @@ def test_skill_frontmatter():
 
 def test_skill_tools():
     fm, _ = parse(SKILL)
-    check_tools(tools(fm["allowed-tools"]), ["inventory", "propose", "status", "decline"])
+    items = tools(fm["allowed-tools"])
+    assert {"Read", "Grep", "Glob"} <= set(items)
+    check_tools(items, ["inventory", "propose", "status", "decline"])
 
 
 def test_agent_frontmatter_and_tools():
@@ -87,3 +90,11 @@ def test_claude_block():
         assert bad not in low
     assert "REUSE THRESHOLD" in t
     assert "reuse-candidate" in t
+
+
+def test_inline_commands_have_no_shell_metachars():
+    for p in (SKILL, AGENT):
+        _, body = parse(p)
+        for cmd in re.findall(r"`([^`]*)`", body):
+            if "reusectl" in cmd or "{{REUSECTL}}" in cmd:
+                assert not set(";&|$<>") & set(re.sub(r"<[^<>]*>", "", cmd)), cmd

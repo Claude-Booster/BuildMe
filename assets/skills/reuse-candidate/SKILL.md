@@ -15,7 +15,8 @@ repetitions were retries, corrections, or governance work, go to step 6
 (decline).
 
 ## 2. Inventory
-Run `reusectl inventory "$PWD"`. Also read ~/.claude/CLAUDE.md, ./CLAUDE.md,
+Run `{{REUSECTL}} inventory "<absolute cwd>"` with the literal path, no
+shell variables. Also read ~/.claude/CLAUDE.md, ./CLAUDE.md,
 ./.claude/rules, and any scripts the task used.
 
 ## 3. Decide (pick the smallest thing that works)
@@ -39,8 +40,10 @@ existing name; if no new asset is justified, go to step 6.
 ## 5. Stage (inactive)
 Write the payload into a temporary folder under ~/.claude-reuse/tmp/<name>/
 (for a skill: <name>/SKILL.md plus resources; for an agent: one .md file).
-The payload is exactly what will be installed at the target. Write
-~/.claude-reuse/tmp/<name>.manifest.json outside the payload:
+The payload is exactly what will be installed at the target. Layout: a skill
+payload is tmp/<name>/SKILL.md (the folder is the skill's contents, no extra
+nesting); an agent or rule payload is tmp/<name>/<name>.md. Write the manifest
+at ~/.claude-reuse/tmp/<name>.manifest.json, outside the payload:
 {"name":"...","type":"skill|agent|rule|script",
  "scope":"workspace|global",
  "target":".claude/skills/<name> or ~/.claude/skills/<name>",
@@ -52,6 +55,10 @@ Run: `reusectl propose <manifest> <payload_dir>`
 Then tell the user: candidate id, what it is, why, conflicts checked, and
 "Review in a NEW session: claude --agent reuse-reviewer. The human then runs
 reusectl approve and promote." Do not review, approve, or promote.
+
+## Argument rules
+Free-text arguments (reasons, rationale) must be plain words only: no
+$ ; & | < > or backticks.
 
 ## 6. Decline (no asset needed)
 If no asset is needed (retries, governance work, existing asset covers it,
