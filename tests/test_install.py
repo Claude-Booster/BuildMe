@@ -70,6 +70,7 @@ def test_fresh_install(env):
             "command": sys.executable,
             "args": [str(launcher), sub],
             "timeout": 5 if sub == "guard" else 10,
+            **({"onFailure": "block"} if sub == "guard" else {}),
         }
         assert "-I" not in hook["args"]
     assert s["hooks"]["PreToolUse"][0]["matcher"] == (
@@ -475,3 +476,18 @@ def test_timeout_added_to_old_entry_and_removed_on_uninstall(env):
     (user / ".claude" / "settings.json").write_text(json.dumps(s), encoding="utf-8")
     run(env, "--uninstall")
     assert "hooks" not in settings(user)
+
+
+def test_guard_onfailure_block_only_on_guard_upgraded_and_removed(env):
+    user, _ = env
+    run(env)
+    s = settings(user)
+    for ev, groups in s["hooks"].items():
+        assert ("onFailure" in groups[0]["hooks"][0]) == (ev == "PreToolUse")
+    del s["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"]  # simulate older install
+    s["theme"] = "x"
+    (user / ".claude" / "settings.json").write_text(json.dumps(s), encoding="utf-8")
+    run(env)
+    assert settings(user)["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] == "block"
+    run(env, "--uninstall")
+    assert settings(user) == {"theme": "x"}

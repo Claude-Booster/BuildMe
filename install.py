@@ -274,6 +274,9 @@ def _merge_settings(obj: dict, ctx: Ctx) -> tuple[dict, bool]:
             "args": [str(ctx.launcher), sub],
             "timeout": TIMEOUTS[sub],
         }
+        if sub == "guard":
+            # fail closed on timeout/crash/missing interpreter (Claude Code >= v2.1.295)
+            entry["onFailure"] = "block"
         group: dict = {}
         if matcher:
             group["matcher"] = matcher
