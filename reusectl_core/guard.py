@@ -230,7 +230,7 @@ def _file_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
             return "deny", "only the reuse-reviewer session may write review-*.json"
         ghome = _real(str(Path.home() / ".claude"))
         for v in vs:
-            if v.name in ASK_NAMES:
+            if v.name.lower() in ASK_NAMES:
                 return "ask", f"write to protected file {v.name}"
             if ".claude" in v.parts and not _under(v, ghome):
                 return "ask", "write to a .claude directory"
