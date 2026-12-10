@@ -125,7 +125,7 @@ jobs:
       # secret is still LIVE, separating real emergencies from noise. Scans the
       # tree so it does not depend on a base/head diff range.
       - name: TruffleHog verified-secret scan
-        uses: trufflesecurity/trufflehog@4dd8831c5f12599465d4d45c3c447b4018a34c85  # v3.97.9
+        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71  # v3.100.1
         with:
           path: ./
           extra_args: --only-verified
