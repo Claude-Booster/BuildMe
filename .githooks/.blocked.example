@@ -22,7 +22,7 @@ BLOCKED_ORG_DOMAIN
 
 # Ready-to-use default (keep as-is, not a placeholder): Windows 8.3 short-path
 # forms. The filesystem derives these from long names (e.g. a long user-profile
-# dir becomes C:\Users\LONGNA~1), so a short path can leak an identity that the
+# folder name is shortened to LONGNA~1), so a short path can leak an identity that the
 # long-form patterns above never see. Anchored to \Users\ to avoid matching
 # unrelated 8.3 names like PROGRA~1 (Program Files).
 [Uu]sers\\[A-Za-z0-9]+~[0-9]
