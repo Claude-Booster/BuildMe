@@ -14,11 +14,34 @@
 # scan:end marker comments, reads only environment variables (no expressions), and is
 # tested by .github/tests/verify-test.sh in the source repo.
 #
-# Known gaps (not scanned here): submodule contents (a gitlink is only a commit id),
-# tags, a word split across lines, encodings other than UTF-8/ASCII and UTF-16 (for
-# example base64), and a pull request that edits this workflow itself (on
-# pull_request the PR's own copy runs; guard it with CODEOWNERS or a ruleset).
-# Fork and Dependabot PRs get no secrets, so the scan fails closed on them (by design).
+# What the scan covers beyond a plain per-line grep of the added lines:
+#  - every commit of the range, not only the net diff; commit author/committer identity and
+#    commit messages; changed paths (also a path holding a line break);
+#  - split words: a word broken by line breaks is found when the pieces sit on consecutive
+#    ADDED lines (up to 4 pieces, 3 line breaks), joined with nothing, with a trailing
+#    backslash or hyphen dropped, or with one space. This is done per commit and also on the
+#    net change of the whole range, so pieces added by different commits are found;
+#  - UTF-16: a changed file that starts with a BOM or looks like BOM-less UTF-16 is decoded
+#    strictly with python3 and scanned as text (non-ASCII words too); if python3 is missing
+#    or the decode fails, the step fails;
+#  - submodules: an added or changed gitlink (mode 160000) cannot be inspected (its commit is
+#    not in this checkout), so it FAILS the step. There is deliberately no allow-list.
+#
+# Known gaps (not scanned here): submodule contents; tags; pieces of a split word that are
+# separated by an unchanged or removed line, a hunk boundary, other text, or by more than 3
+# line breaks; a word split across the lines of a commit message; encodings other than
+# UTF-8/ASCII and UTF-16 (for example UTF-32 or base64); BOM-less UTF-16 made mostly of
+# non-Latin letters, or whose UTF-16 look only shows after its first 8 KiB (not recognised
+# as UTF-16: only its ASCII words are found); and a pull request that edits this
+# workflow itself (on pull_request the PR's own copy runs; guard it with CODEOWNERS or a
+# ruleset). Fork and Dependabot PRs get no secrets, so the scan fails closed on them (by design).
+#
+# Fail-closed side effect: a changed file that starts with FF FE / FE FF, or looks like UTF-16,
+# but does not decode strictly (odd length, a lone surrogate) fails the step, with no allow-list.
+#
+# KNOWN GAP, TruffleHog: it runs with --only-verified, so a detected secret that the provider
+# cannot confirm as live (revoked, rotated, a private or self-hosted service, a detector
+# without verification) passes. This is deliberate for now and is to be decided separately.
 #
 # .githooks/.blocked.example is scanned like any other file. Older copies of it held a
 # sample short path in a comment that the default 8.3 pattern matches, so a full-history
@@ -63,6 +86,13 @@ jobs:
           die() { echo "::error::$*"; exit 1; }
           [ -n "${BLOCKED_PATTERNS:-}" ] || die "BLOCKED_PATTERNS secret is not set. Re-run setup-commit-guard.ps1."
           [ -n "${HEAD_SHA:-}" ] || die "no head commit given."
+          # The ids come from the event payload: they must be hex object ids before anything uses
+          # them, and no message prints them.
+          hex='^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$'
+          [[ "$HEAD_SHA" =~ $hex ]] || die "head commit id is not a hex object id (value not printed)."
+          if [ -n "${BASE_SHA:-}" ]; then
+            [[ "$BASE_SHA" =~ $hex ]] || die "base commit id is not a hex object id (value not printed)."
+          fi
 
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
@@ -72,10 +102,13 @@ jobs:
           # Every commit in the range is scanned, not only the net diff: a word added in one
           # commit and removed in the next is still published in history. First push or
           # unknown base -> the whole history of head, root commit included.
+          # netbase: what the net change is measured from (the empty tree when the base is unknown).
           if git cat-file -e "${BASE_SHA:-}^{commit}" 2>/dev/null; then
             range="$BASE_SHA..$HEAD_SHA"
+            netbase="$BASE_SHA"
           else
             range="$HEAD_SHA"
+            netbase="$(git hash-object -t tree --stdin < /dev/null)"
           fi
           git rev-list --count "$range" > "$tmp/count"
           commits="$(cat "$tmp/count")"
@@ -86,10 +119,11 @@ jobs:
           # "clean". grep reads a regular file here, never a pipe: with `grep -q` at the end
           # of a pipe, an early match makes the writer die of SIGPIPE and `pipefail` then
           # turns a real match into "no match". -a: NUL bytes or invalid UTF-8 never turn
-          # the file into "binary" with its matches hidden.
+          # the file into "binary" with its matches hidden. grep's own stderr is dropped so
+          # that no tool message can ever carry pattern text into the log.
           hit() {
             local rc=0
-            grep -qaiE -- "$BLOCKED_PATTERNS" "$1" || rc=$?
+            grep -qaiE -- "$BLOCKED_PATTERNS" "$1" 2>/dev/null || rc=$?
             case "$rc" in
               0) return 0 ;;
               1) return 1 ;;
@@ -102,6 +136,82 @@ jobs:
           if hit "$tmp/blank"; then
             die "BLOCKED_PATTERNS matches an empty line (empty alternative or stray newline); fix the secret."
           fi
+
+          # path_hits NAME: 0 = the name matches. A name can hold a line break, so it is also tested
+          # with line breaks turned into spaces and with them removed: it cannot hide a word, and
+          # the sanitised label used in messages can never show one.
+          path_hits() {
+            printf '%s\n' "$1" > "$tmp/path" || die "cannot write a path to scan."
+            printf '%s' "$1" | tr '\n\r' '  ' > "$tmp/path2" || die "cannot write a path to scan."
+            printf '%s' "$1" | tr -d '\n\r' > "$tmp/path3" || die "cannot write a path to scan."
+            hit "$tmp/path" || hit "$tmp/path2" || hit "$tmp/path3"
+          }
+
+          # winjoin DELIM FILE: joins every 6 consecutive lines of FILE with DELIM, at offset 0 and
+          # again at offset 3, so any run of up to 4 pieces (3 line breaks) lies inside at least one
+          # joined line. DELIM \0 means "nothing" (the paste(1) spelling of an empty delimiter).
+          winjoin() {
+            paste -d "$1" - - - - - - < "$2" || return 1
+            tail -n +4 "$2" | paste -d "$1" - - - - - -
+          }
+          # split_hit FILE: FILE holds one line per diff line: the content of an added line, or a lone
+          # \001 for any other line (header, hunk header, context or removed line), so a join never
+          # crosses a hunk or a commit. Lines are trimmed (CR, leading and trailing blanks); the
+          # words are searched joined with nothing, joined with one trailing backslash or hyphen
+          # dropped per line ("ab-" / "ab\" continuations), and joined with one space (a phrase
+          # wrapped across lines). Every step is checked: this runs in an `if`, where set -e is off.
+          split_hit() {
+            LC_ALL=C sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$1" > "$tmp/s2" \
+              || die "cannot normalise the added lines."
+            LC_ALL=C sed -e 's/[-\\]$//' -e 's/[[:space:]]*$//' "$tmp/s2" > "$tmp/s1" \
+              || die "cannot normalise the added lines."
+            { winjoin '\0' "$tmp/s1" && winjoin '\0' "$tmp/s2" && winjoin ' ' "$tmp/s2"; } > "$tmp/win" \
+              || die "joining the added lines failed."
+            hit "$tmp/win"
+          }
+          # scan_diff DIFF LABEL NOTE: scans the added lines of the diff in DIFF (git log -p of one
+          # path over the range, or a unified diff of decoded text). Added lines only: after the first
+          # @@ of a file diff every line that starts with + is an added line, including one whose
+          # content starts with +; each 'diff --git' header resets the state. LC_ALL=C: awk handles
+          # every byte (NUL, invalid UTF-8) as a byte, never as a broken character. NOTE is a fixed
+          # suffix for the messages. UTF-16 (as written by Windows PowerShell 5.1 `>`): ASCII text in
+          # UTF-16 LE or BE is the same text with a NUL beside each byte, so the NULs are dropped
+          # and the text is scanned again (non-ASCII words need the real decode below).
+          scan_diff() {
+            local d="$1" lab="$2" note="${3:-}"
+            LC_ALL=C awk '/^diff --git / { h = 0; next } /^@@/ { h = 1; next } h && /^\+/ { print substr($0, 2) }' \
+              "$d" > "$tmp/added" || die "cannot read the added lines of: $lab"
+            tr -d '\000' < "$tmp/added" > "$tmp/added.nonul" || die "cannot read the added lines of: $lab"
+            if hit "$tmp/added" || hit "$tmp/added.nonul"; then
+              echo "::error::restricted identifier found in added lines of: $lab$note"
+              fail=1
+              return 0
+            fi
+            LC_ALL=C awk '/^diff --git / { h = 0; print "\001"; next } /^@@/ { h = 1; print "\001"; next }
+                          h && /^\+/ { print substr($0, 2); next } { print "\001" }' \
+              "$d" > "$tmp/norm" || die "cannot read the added lines of: $lab"
+            tr -d '\000' < "$tmp/norm" > "$tmp/norm.nonul" || die "cannot read the added lines of: $lab"
+            if split_hit "$tmp/norm" || split_hit "$tmp/norm.nonul"; then
+              echo "::error::restricted identifier found in added lines of: $lab$note (text joined across line breaks)"
+              fail=1
+            fi
+          }
+
+          # utf16_kind FILE: prints bom | le | be | none. bom = starts with FF FE or FE FF. le/be (no
+          # BOM) = at least half of the byte pairs in the first 8 KiB are "nonzero,00" (le) or
+          # "00,nonzero" (be) and the other pattern is rare. Ordinary text and normal binaries
+          # never look like this; UTF-16 ASCII-range text always does.
+          utf16_kind() {
+            head -c 8192 "$1" | od -An -v -tx1 -w2 | awk '
+              NR == 1 && (($1 == "ff" && $2 == "fe") || ($1 == "fe" && $2 == "ff")) { bom = 1 }
+              NF == 2 { p++; if ($2 == "00" && $1 != "00") l++; else if ($1 == "00" && $2 != "00") b++ }
+              END {
+                if (bom) print "bom"
+                else if (p > 0 && l * 2 >= p && b * 10 <= l) print "le"
+                else if (p > 0 && b * 2 >= p && l * 10 <= b) print "be"
+                else print "none"
+              }'
+          }
 
           fail=0
 
@@ -120,16 +230,33 @@ jobs:
             fail=1
           fi
 
-          # 1) Changed paths and added lines, in every commit of the range. The path list is
+          # 1) Changed entries (mode, blob ids, path), in every commit of the range. The list is
           #    written to a file first, so a failing git is a failing step (a process
           #    substitution would hide it). -z keeps any filename intact. Deleted paths are
           #    dropped (--diff-filter=d), with no object lookup, so a submodule path is still
-          #    scanned as a name.
-          git log -z -m --root --no-renames --diff-filter=d --name-only --format= "$range" > "$tmp/names.all"
+          #    scanned as a name. --no-abbrev: full blob ids for the UTF-16 step.
+          git log -z -m --root --no-renames --no-abbrev --diff-filter=d --raw --format= "$range" > "$tmp/raw.z"
+          rawre='^:[0-7]{6} [0-7]{6} [0-9a-f]{40,64} [0-9a-f]{40,64} [A-Z]$'
+          : > "$tmp/names.all"
+          : > "$tmp/ent.all"
+          # The net change of the whole range (netbase to head) is listed too: pieces of a word that
+          # were added by different commits sit side by side only there.
+          git diff -z --raw --no-abbrev --no-renames --diff-filter=d "$netbase" "$HEAD_SHA" > "$tmp/net.z"
+          cat "$tmp/raw.z" "$tmp/net.z" > "$tmp/raw.all"
+          while IFS= read -r -d '' -u 4 meta; do
+            meta="${meta#$'\n'}"   # git may put a line break between commits' entries
+            [ -n "$meta" ] || continue
+            IFS= read -r -d '' -u 4 p || die "malformed change list from git log."
+            [[ "$meta" =~ $rawre ]] || die "unexpected entry in the change list from git log."
+            printf '%s\0' "$p" >> "$tmp/names.all"
+            printf '%s\t%s\0' "${meta#:}" "$p" >> "$tmp/ent.all"
+          done 4< "$tmp/raw.all"
           # LC_ALL=C: compare names byte for byte. In a locale collation, two different names
           # can compare equal and `sort -u` would silently drop one of them.
           LC_ALL=C sort -zu "$tmp/names.all" > "$tmp/names"
+          LC_ALL=C sort -zu "$tmp/ent.all" > "$tmp/ent"
 
+          # 1a) Paths and added lines.
           n=0
           while IFS= read -r -d '' -u 3 f; do
             [ -n "$f" ] || continue
@@ -140,41 +267,75 @@ jobs:
 
             # Paths are scanned too, mirroring the local pre-commit hook. A path that matches
             # is reported by number only: a restricted word must not be echoed into the log.
-            pathhit=0
-            printf '%s\n' "$f" > "$tmp/path"
-            # A name split across lines (a newline inside it) is one path, not two: test it
-            # again with newlines turned into spaces, so it cannot hide a word, and so the
-            # sanitised label below can never show one.
-            printf '%s' "$f" | tr '\n\r' '  ' > "$tmp/path2"
-            if hit "$tmp/path" || hit "$tmp/path2"; then
-              pathhit=1
+            if path_hits "$f"; then
               echo "::error::changed path #$n matches a restricted pattern (name not echoed)"
               fail=1
-            fi
-            if [ "$pathhit" -eq 1 ]; then
               label="path #$n"
             else
               label="${f//[^[:alnum:]._\/ -]/?}"   # no newline or workflow-command characters
             fi
 
-            # Added lines only: after the first @@ of a file diff every line that starts with
-            # + is an added line, including one whose content starts with +; each per-commit
-            # 'diff --git' header resets the state. --text: binary files and a '-diff' or
-            # 'binary' .gitattributes are still scanned. --literal-pathspecs: a filename such
-            # as ':(top)x' is a name, not pathspec magic. LC_ALL=C: awk handles every byte
-            # (NUL, invalid UTF-8) as a byte, never as a broken character.
+            # --text: binary files and a '-diff' or 'binary' .gitattributes are still scanned.
+            # --literal-pathspecs: a filename such as ':(top)x' is a name, not pathspec magic.
             git --literal-pathspecs log -p -m --root --full-history -U0 --text --no-textconv --no-ext-diff \
                 --no-color --no-renames --format= "$range" -- "$f" > "$tmp/diff"
-            LC_ALL=C awk '/^diff --git / { h = 0; next } /^@@/ { h = 1; next } h && /^\+/ { print substr($0, 2) }' \
-              "$tmp/diff" > "$tmp/added"
-            # UTF-16 (as written by Windows PowerShell 5.1 `>`): ASCII text in UTF-16 LE or BE
-            # is the same text with a NUL beside each byte, so drop the NULs and scan again.
-            tr -d '\000' < "$tmp/added" > "$tmp/added.nonul"
-            if hit "$tmp/added" || hit "$tmp/added.nonul"; then
-              echo "::error::restricted identifier found in added lines of: $label"
-              fail=1
-            fi
+            scan_diff "$tmp/diff" "$label" ""
+            git --literal-pathspecs diff -U0 --text --no-textconv --no-ext-diff --no-color --no-renames \
+                "$netbase" "$HEAD_SHA" -- "$f" > "$tmp/net.diff"
+            scan_diff "$tmp/net.diff" "$label" " (net change)"
           done 3< "$tmp/names"
+
+          # 1b) What each changed entry is: a submodule pointer (mode 160000) cannot be scanned, so
+          #     it fails; a UTF-16 blob is decoded and its added lines are scanned as text. The
+          #     modes and blob ids come from the commit's own diff, so nothing is looked up by name.
+          k=0
+          while IFS= read -r -d '' -u 3 rec; do
+            [ -n "$rec" ] || continue
+            k=$((k + 1))
+            meta="${rec%%$'\t'*}"
+            f="${rec#*$'\t'}"
+            case "$f" in .githooks/.blocked) continue ;; esac
+            read -r omode nmode osha nsha _ <<< "$meta" || die "unexpected entry in the change list."
+            if path_hits "$f"; then
+              label="entry #$k"
+            else
+              label="${f//[^[:alnum:]._\/ -]/?}"
+            fi
+            if [ "$nmode" = "160000" ]; then
+              echo "::error::changed submodule entry ($label): submodule contents cannot be scanned, refusing to pass"
+              fail=1
+              continue
+            fi
+            git cat-file blob "$nsha" > "$tmp/new.blob" 2>/dev/null || die "cannot read changed entry ($label)."
+            u16="$(utf16_kind "$tmp/new.blob" 2>/dev/null)" || die "cannot inspect the encoding of changed entry ($label)."
+            case "$u16" in
+              none) ;;
+              bom|le|be)
+                command -v python3 > /dev/null 2>&1 || die "python3 is not available; cannot decode UTF-16 changed entry ($label)."
+                case "$u16" in bom) codec=utf-16 ;; le) codec=utf-16-le ;; *) codec=utf-16-be ;; esac
+                # -I: isolated mode, so a file of the checkout (a codecs.py or a package named like a
+                # standard module) is never imported, and no PYTHON* variable is read.
+                dec='import sys; sys.stdout.buffer.write(open(sys.argv[2], "rb").read().decode(sys.argv[1]).encode("utf-8"))'
+                python3 -I -c "$dec" "$codec" "$tmp/new.blob" > "$tmp/new.txt" 2>/dev/null \
+                  || die "changed entry ($label) looks like UTF-16 but could not be decoded."
+                # The old side only decides which lines count as added: if it is missing or cannot
+                # be decoded it is treated as empty, so more is scanned, never less.
+                : > "$tmp/old.txt"
+                case "$osha" in
+                  *[!0]*)
+                    if [ "$omode" != "160000" ]; then
+                      git cat-file blob "$osha" > "$tmp/old.blob" 2>/dev/null || die "cannot read the old side of changed entry ($label)."
+                      python3 -I -c "$dec" "$codec" "$tmp/old.blob" > "$tmp/old.txt" 2>/dev/null || : > "$tmp/old.txt"
+                    fi ;;
+                esac
+                rc=0
+                LC_ALL=C diff -a -U0 "$tmp/old.txt" "$tmp/new.txt" > "$tmp/u16.diff" 2>/dev/null || rc=$?
+                [ "$rc" -le 1 ] || die "diff failed for the decoded text of changed entry ($label)."
+                scan_diff "$tmp/u16.diff" "$label" " (decoded from UTF-16)"
+                ;;
+              *) die "unexpected encoding check result for changed entry ($label)." ;;
+            esac
+          done 3< "$tmp/ent"
 
           # 2) Commit author/committer identity and commit messages across the range.
           git log --format='%an %ae|%cn %ce%n%B' "$range" > "$tmp/ident"
