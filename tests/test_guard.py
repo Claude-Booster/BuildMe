@@ -96,6 +96,7 @@ def test_relative_path_uses_cwd(rhome):
     assert guard.decide("Write", {"file_path": "candidates.json"}, c)[0] == "deny"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="backslash is a separator only on Windows")
 def test_mixed_slashes(rhome, ctx):
     p = str(rhome).replace("\\", "/") + "\\state/candidates.json"
     assert fdec("Write", p, ctx)[0] == "deny"
@@ -185,9 +186,14 @@ def test_ws_claude_and_names_ask(rhome, ws, ctx, tool):
     assert fdec(tool, ws / ".claude" / "skills" / "x.md", ctx)[0] == "ask"
     assert fdec(tool, ws / ".claude" / "anything", ctx)[0] == "ask"
     assert fdec(tool, ws / "CLAUDE.md", ctx)[0] == "ask"
-    assert fdec(tool, ws / "sub" / "claude.MD", ctx)[0] == "ask"
     assert fdec(tool, Path.home() / ".claude" / "settings.json", ctx)[0] == "ask"
     assert fdec(tool, ws / ".claude" / "settings.local.json", ctx)[0] == "ask"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="case-insensitive file names are Windows-only")
+@pytest.mark.parametrize("tool", FILE_TOOLS)
+def test_ws_claude_md_case_variant_ask(rhome, ws, ctx, tool):
+    assert fdec(tool, ws / "sub" / "claude.MD", ctx)[0] == "ask"
 
 
 def test_benign_file_write_no_decision(rhome, ws, ctx):
@@ -759,7 +765,6 @@ C1_DENY = [
     "echo x > ~/.claude-re*/state/candidates.json",
     "echo x > ~/.claude-reus?/state/candidates.json",
     "cat ~/.claude-$'\\x72'euse/state/x",
-    r"Get-Content ~\.claude-re*\state\candidates.json",
     r"Get-Content ~\.claude-re?use\state\candidates.json",
     r"claude --agent reuse-revi\ewer",
     "claude --agent reuse-rev*",
@@ -773,7 +778,6 @@ C1_ASK = [
     "cp x ~/.cl*/skills/x",
     "cp x ~/.claud?/skills/x",
     "cp x ~/.claude/sk*/x",
-    r"Copy-Item x ~\.cl*\skills\x",
 ]
 
 
@@ -787,6 +791,27 @@ def test_c1_escape_glob_deny(creuse, tool, cmd):
 @pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
 @pytest.mark.parametrize("cmd", C1_ASK)
 def test_c1_escape_glob_ask(rhome, gclaude, ctx, tool, cmd):
+    assert shdec(cmd, ctx, tool)[0] == "ask", cmd
+
+
+_WIN_BACKSLASH_GLOBS = [
+    (r"Get-Content ~\.claude-re*\state\candidates.json", "deny"),
+    ("Set-Location ~; cat .c*\\state\\candidates.json", "deny"),
+    ("sl ~; cat .c*\\state\\candidates.json", "deny"),
+]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="backslash is a separator only on Windows")
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize("cmd,want", _WIN_BACKSLASH_GLOBS)
+def test_backslash_globs_windows(creuse, tool, cmd, want):
+    assert shdec(cmd, _cctx(creuse), tool)[0] == want, cmd
+
+
+@pytest.mark.skipif(os.name != "nt", reason="backslash is a separator only on Windows")
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+def test_backslash_glob_ask_windows(rhome, gclaude, ctx, tool):
+    cmd = r"Copy-Item x ~\.cl*\skills\x"
     assert shdec(cmd, ctx, tool)[0] == "ask", cmd
 
 
@@ -942,8 +967,6 @@ def _cctx(user):
         "cd ~ && cat .c*/state/candidates.json",
         "cd ~; cat .c?aude-reuse/state/candidates.json",
         "pushd ~ && cat .c*/state/candidates.json",
-        "Set-Location ~; cat .c*\\state\\candidates.json",
-        "sl ~; cat .c*\\state\\candidates.json",
         'cd "~" && cat ".c*/state/candidates.json"',
         "cat .c*/state/candidates.json",  # payload cwd is the home dir
     ],
