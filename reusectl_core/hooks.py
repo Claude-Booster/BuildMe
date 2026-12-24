@@ -50,7 +50,7 @@ def capture() -> None:
     try:
         p = read_stdin_json()
         sid, prompt = _str(p, "session_id"), _str(p, "prompt")
-        if sid and prompt:
+        if sid and prompt and not _str(p, "agent_id"):  # subagent turns are not repeats
             ledger.record_capture(sid, _str(p, "cwd"), tokens.signature(prompt))
     except Exception:
         pass
@@ -59,8 +59,9 @@ def capture() -> None:
 def stop() -> None:
     """Stop: count the completed turn; emit non-error feedback at the threshold."""
     try:
-        sid = _str(read_stdin_json(), "session_id")
-        text = ledger.record_stop(sid) if sid else None
+        p = read_stdin_json()
+        sid = _str(p, "session_id")
+        text = ledger.record_stop(sid) if sid and not _str(p, "agent_id") else None
         if text:
             out = {"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": text}}
             sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))

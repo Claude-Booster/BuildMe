@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 270" role="img" aria-labelledby="t d">
   <title id="t">Candidate status machine</title>
-  <desc id="d">A candidate starts inactive. Review moves it to reviewed or needs-revision. Reviewed becomes approved with a human approval, approved becomes promoted with a human promotion, and promoted can be rolled back. Review can also reject it. Reject is possible from inactive, needs-revision, reviewed and approved.</desc>
+  <desc id="d">A candidate starts inactive. Review moves it to reviewed or needs-revision. Reviewed becomes approved when the human approves, and approval installs the asset at once so approved becomes promoted in the same step. If the install fails the state stays approved and promote retries it. Promoted can be rolled back. Review can also reject it. Reject is possible from inactive, needs-revision, reviewed and approved.</desc>
   <style>
     .n{font:700 13px Georgia,'Times New Roman',serif;fill:#12232E}
     .e{font:11px ui-monospace,Consolas,'Courier New',monospace;fill:#3b4f5c}
@@ -18,8 +18,8 @@
 
   <!-- happy path, top row -->
   <line class="l" x1="155" y1="70" x2="235" y2="70"/><text class="e" x="195" y="60" text-anchor="middle">review</text>
-  <line class="l" x1="365" y1="70" x2="455" y2="70"/><text class="e" x="410" y="60" text-anchor="middle">approve</text>
-  <line class="g" x1="585" y1="70" x2="665" y2="70"/><text class="e" x="625" y="60" text-anchor="middle">promote</text>
+  <line class="l" x1="365" y1="70" x2="455" y2="70"/><text class="e" x="410" y="60" text-anchor="middle">approve (you)</text>
+  <line class="g" x1="585" y1="70" x2="665" y2="70"/><text class="e" x="625" y="60" text-anchor="middle">installs</text>
   <line class="l" x1="730" y1="86" x2="730" y2="144"/><text class="e" x="738" y="120">rollback</text>
 
   <!-- inactive -> needs-revision -->
@@ -39,5 +39,5 @@
   <rect x="25" y="144" width="130" height="32" rx="8" fill="#fff" stroke="#12232E" stroke-width="2"/><text class="n" x="90" y="165" text-anchor="middle">needs-revision</text>
   <rect x="235" y="144" width="130" height="32" rx="8" fill="#fff" stroke="#B3342B" stroke-width="2"/><text class="n" x="300" y="165" text-anchor="middle">rejected</text>
   <rect x="665" y="144" width="130" height="32" rx="8" fill="#fff" stroke="#3b4f5c" stroke-width="2"/><text class="n" x="730" y="165" text-anchor="middle">rolled-back</text>
-  <text class="e" x="32" y="256">The model can only propose. Review needs an attested separate session; approve, promote and rollback need you.</text>
+  <text class="e" x="32" y="256">Most capable model reviews in-session. Approve installs; promote only retries. Cleanup is automatic.</text>
 </svg>

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 330" role="img" aria-labelledby="t d">
   <title id="t">BuildMe lifecycle</title>
-  <desc id="d">A repeated task is counted three times, staged as an inactive candidate, reviewed in a separate session, then activated only by a human command. Model attempts to cross the human gate are denied.</desc>
+  <desc id="d">A repeated task is counted three times, staged as an inactive candidate, reviewed automatically by the most capable model in the same session, then activated immediately when the human approves in a confirmation dialog, with automatic cleanup. Model attempts to cross the human gate are denied.</desc>
   <style>
     .bg{fill:#E6ECF0}
     .t{font:700 15px Georgia,'Times New Roman',serif;fill:#12232E}
@@ -46,7 +46,7 @@
     }
   </style>
   <rect class="bg" width="960" height="330"/>
-  <text x="40" y="52" class="h">Three repeats in. Nothing runs until a human says so.</text>
+  <text x="40" y="52" class="h">Three repeats in. Nothing runs until you click Allow.</text>
   <line x1="70" y1="142" x2="890" y2="142" stroke="#12232E" stroke-width="1.5" stroke-dasharray="2 6"/>
 
   <g>
@@ -65,25 +65,25 @@
     <rect class="g2" x="334" y="92" width="132" height="100" rx="11" fill="none" stroke="#D9921F" stroke-width="5" opacity="0"/>
     <rect x="340" y="98" width="120" height="88" rx="8" fill="#fff" stroke="#D9921F" stroke-width="2" stroke-dasharray="6 5"/>
     <text x="400" y="122" text-anchor="middle" class="t">Quarantine</text>
-    <text x="400" y="172" text-anchor="middle" class="s">inactive</text>
+    <text x="400" y="172" text-anchor="middle" class="s">inactive draft</text>
   </g>
   <g>
     <rect class="g3" x="504" y="92" width="132" height="100" rx="11" fill="none" stroke="#12232E" stroke-width="5" opacity="0"/>
     <rect x="510" y="98" width="120" height="88" rx="8" fill="#fff" stroke="#12232E" stroke-width="2"/>
-    <text x="570" y="122" text-anchor="middle" class="t">Reviewer</text>
-    <text x="570" y="172" text-anchor="middle" class="s">separate session</text>
+    <text x="570" y="122" text-anchor="middle" class="t">Review</text>
+    <text x="570" y="172" text-anchor="middle" class="s">most capable model</text>
   </g>
   <g>
     <rect class="g4" x="674" y="92" width="132" height="100" rx="11" fill="none" stroke="#2E6F4E" stroke-width="5" opacity="0"/>
     <rect x="680" y="98" width="120" height="88" rx="8" fill="#fff" stroke="#2E6F4E" stroke-width="2"/>
-    <text x="740" y="122" text-anchor="middle" class="t">Human key</text>
-    <text x="740" y="172" text-anchor="middle" class="s">approve, promote</text>
+    <text x="740" y="122" text-anchor="middle" class="t">You approve</text>
+    <text x="740" y="172" text-anchor="middle" class="s">dialog: Allow</text>
   </g>
   <g>
     <rect class="g5" x="824" y="92" width="132" height="100" rx="11" fill="none" stroke="#2E6F4E" stroke-width="5" opacity="0"/>
     <rect x="830" y="98" width="120" height="88" rx="8" fill="#fff" stroke="#2E6F4E" stroke-width="2"/>
     <text x="890" y="122" text-anchor="middle" class="t">Active</text>
-    <text x="890" y="172" text-anchor="middle" class="s">restart to load</text>
+    <text x="890" y="172" text-anchor="middle" class="s">auto cleanup</text>
   </g>
 
   <g transform="translate(70,0)">
@@ -102,8 +102,8 @@
     <text x="142" y="256" class="m">model writes to ~/.claude/**  asks first</text>
     <text class="deny d2" x="500" y="256">DENIED  state/ + attest/</text>
     <rect x="560" y="276" width="330" height="30" rx="5" fill="#fff" stroke="#B3342B" stroke-width="1.5"/>
-    <text x="572" y="296" class="m">model runs approve / promote</text>
-    <text class="deny d1" x="552" y="296" text-anchor="end">DENIED</text>
+    <text x="572" y="296" class="m">model approves / rejects / rolls back</text>
+    <text class="deny d1" x="552" y="296" text-anchor="end">DENIED unless Allow</text>
   </g>
-  <text x="40" y="320" class="s">guard hook: exact-command allowlist, hashes bound at review, approve and promote</text>
+  <text x="40" y="320" class="s">same session: reviewer subagent, then approve activates at once. Auto, bypass, accept-edits, plan: run in a terminal</text>
 </svg>

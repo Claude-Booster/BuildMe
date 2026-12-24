@@ -13,22 +13,46 @@ An over-eager or prompt-injected Claude Code model, working through Claude Code 
 ## How
 
 - A guard hook allows only exact `reusectl` commands, denies writes under `~/.claude-reuse` (except `tmp/`), and asks you before anything touches your asset folders.
-- Candidate status lives in one state file, bound to content hashes recomputed at review, approve and promote.
-- Review needs a recorded, single-use attestation from a different session running the reviewer agent.
-- Approve, promote, rollback and reject need an interactive terminal.
-- A review from a nested `claude -p` session is refused, and `Agent(reuse-reviewer)` is denied in permissions.
+- Candidate status lives in one state file, bound to content hashes recomputed at review, approve and install.
+- Review needs a recorded, single-use attestation, stamped by the guard, from the `reuse-reviewer` subagent (non-empty `agent_id`, different from the creator's) whose runtime model is ranked, at least Sonnet and at least as capable as the author's.
+- The reviewer launch is gated: the guard denies a `reuse-reviewer` launch unless the prompt is exactly `Review candidate <id>.` and any per-call model argument is a ranked family at or above the floor (Sonnet) and the author's tier.
+- Approve, reject and rollback need a human decision: a Claude Code confirmation dialog (default permission mode only) or an interactive terminal. The installer never writes allow rules for `approve`, `reject`, `rollback` or `promote`, so the dialog cannot be skipped by a rule, and a test asserts this.
+- A headless `claude --agent reuse-reviewer` launched from a shell is still denied (tripwire).
+
+## Changes in v1.1
+
+**Weaker: the reviewer shares the session.** The reviewer is a subagent of the creator's session, and the creator writes its launch prompt, so the creator could try to steer it. Mitigations: the launch prompt is fixed and enforced by the guard (the id only, no summary or suggested verdict); the agent file tells the reviewer to ignore verdict hints and judge only the staged files and the hash; the guard stamps the reviewer's identity and runtime model, so a less capable, unranked or non-reviewer caller is refused; a project-level or modified reviewer agent file is refused; the review is hash-bound and single use; and you see the verdict, reviewer model and agent id before confirming. The creator main session still cannot run or write a review (it has no `agent_id`).
+
+**Residual risk: messages to a running reviewer.** The creating session can send a message to a running reviewer subagent. The reviewer is told to ignore any message after its launch prompt, but that is an instruction, not a technical control, and the guard does not gate that channel. So the fixed launch prompt is not a complete independence control. You see the verdict, the reviewer identity and the model before you decide, so check them.
+
+**Weaker: capability limits.** BuildMe cannot query which models a plan offers, so the skill finds the most capable available model by trying and retrying one tier down. If only the author's own tier works, the review is allowed but weaker: it is flagged ("same capability tier as the author; no stronger model was used") and shown to you in the approve and reject dialogs and in `status`, so the human decides knowing that. A future model family that is not in the ranking is refused until you add it to `model_ranking` in `~/.claude-reuse/config.json`. The ranking is read from your own config, which the guard protects like other BuildMe state. A `model_ranking` override can move a family above the floor, so the file is user-owned and guard-protected and you should change it only on purpose.
+
+**Click-through.** In-session approval relies on you reading the dialog. A person can click Allow without reading, and the model chooses when to ask. Mitigations: the dialog states asset, target, hash prefix, verdict, reviewer and creator; it appears only in default permission mode (other modes are denied with a terminal instruction); attestations are single use, time-boxed and bound to the exact command; every hash and state check is re-run at execution.
+
+**Declined dialogs.** If you decline a dialog, the attestation the guard already stamped stays valid for 15 minutes for that exact command only, and is single use. It cannot be used for another id or another command, and `lifecycle` re-checks the state when it runs. The 15 minute window exists because reading a dialog can take minutes; `propose` and `review` stay at 60 seconds.
+
+**Rollback risk.** A model could ask to roll back a guardrail rule. The dialog names the asset and target, and rollback only removes; it refuses if you modified the installed file.
+
+**Allow rules and why they are safe.** The installer adds allow rules (Bash and PowerShell forms, plus Read of candidates and tmp and Write of tmp) only for `propose`, `review`, `hash`, `status`, `inventory` and `decline`. `propose` and `review` are gated by guard-written attestations that `lifecycle` re-checks even if the guard is absent; the rest are read-only or only set a cooldown. Rules are best effort on Windows, because backslash handling in Bash specifiers is not documented. No rule exists for approve, reject, rollback or promote, and no Edit or Write rule exists for `~/.claude` or the asset folders: the guard's "ask" on writes to active asset directories remains the control.
+
+**Unchanged.** The model cannot approve, promote or write state on its own; every transition is hash-verified; the guard fails closed.
+
+## Version requirements
+
+- Claude Code 2.1.295 or later for `"onFailure": "block"` on the guard hook. On older versions a guard that times out does not block the call; how they treat the unknown field is unverified.
+- Claude Code 2.1.345 or later for the hook input `model` field inside a subagent. If `agent_id` or `model` is absent, reviews are refused, not trusted. The installer warns when `claude --version` is older than 2.1.345.
+- It is not documented whether a subagent shares the parent's `session_id`, so ownership uses `(session_id, agent_id)` and nothing depends on either answer.
 
 ## What it does not defend against
 
 BuildMe is a tripwire and a human checkpoint, not a sandbox.
 
 - **Script indirection.** A model that writes a script into `tmp/` and runs it can do what you can do. The guard sees the literal command, not what the script does.
-- **Forged terminals.** A pseudo-terminal passes the interactive check. That check is a speed bump, which is why `approve` shows you the creator and reviewer sessions, models and times, so you can verify independence yourself.
+- **Forged terminals.** A pseudo-terminal passes the interactive check. That check is a speed bump, which is why approval shows you the creator and reviewer identities, models and times, so you can verify independence yourself.
 - **Hostile local processes** running as your user.
 - **Hash privacy.** Token hashes use a salt stored on the same disk, so they are pseudonymous, not private.
-
 - **Runtime-computed paths and hard links.** Commands that build a path at run time (`find ... -exec`, `Join-Path`), names assembled from variables, and hard links are not seen by the guard.
-- **Guard failure on older Claude Code.** The installer sets `"onFailure": "block"` on the guard hook, so a guard that crashes, times out or prints invalid output blocks the tool call. That field needs Claude Code v2.1.295 or later. On older versions a timed-out guard does not block the call. How those versions treat the unknown field is unverified.
+- **Cloud and remote sessions** where the local hooks and state do not run.
 
 ## Optional hardening
 

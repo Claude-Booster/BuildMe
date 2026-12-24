@@ -7,7 +7,9 @@ import io
 import json
 import os
 import shutil
+import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,8 @@ from reusectl_core.lifecycle import LifecycleError
 
 FIX = Path(__file__).parent / "fixtures" / "candidates"
 REAL_REQUIRE_HUMAN = lifecycle.require_human
+REAL_REVIEWER_OK = lifecycle._reviewer_agent_ok
+REAL_MODEL_OK = lifecycle._reviewer_model_ok
 REQUIRED = ["name", "type", "scope", "target", "workspace", "cluster", "rationale", "dedup_report"]
 STATUSES = [
     "inactive",
@@ -27,6 +31,13 @@ STATUSES = [
     "promoted",
     "rolled-back",
 ]
+
+
+def fake_model_policy(reviewer_model, creator_model):
+    """Stand-in for models.reviewer_ok: 'weak-*' is refused, equal models are the same tier."""
+    if reviewer_model.startswith("weak-"):
+        return False, f"reviewer model '{reviewer_model}' is below the author's tier", False
+    return True, "", reviewer_model == creator_model
 
 
 class FakeLedger:
@@ -58,11 +69,13 @@ class Env:
         self.claude = Path.home() / ".claude"
         self.ledger = FakeLedger(self.ws)
         self.n = 0
+        self.mp = None
 
     # --- builders
-    def payload(self, name="demo", type="skill"):
+    def payload(self, name="demo", type="skill", in_home_tmp=False):
         self.n += 1
-        d = self.tmp / "tmp" / f"p{self.n}" / name
+        base = (self.rhome / "tmp") if in_home_tmp else (self.tmp / "tmp")
+        d = base / f"p{self.n}" / name
         d.mkdir(parents=True)
         if type == "skill":
             shutil.copytree(FIX / "skill", d, dirs_exist_ok=True)
@@ -101,18 +114,43 @@ class Env:
             sid, {"model": model, "agent_type": agent_type, "nested": nested, "ts": time.time()}
         )
 
-    def attest(self, argv, sid, agent_type="main", agent_id=None, sha_argv=None, verdict_sha=None):
+    def attest(
+        self,
+        argv,
+        sid,
+        agent_type="main",
+        agent_id=None,
+        sha_argv=None,
+        verdict_sha=None,
+        model="",
+        **extra,
+    ):
         key = lifecycle.attest_key(argv)
         rec = {
             "session_id": sid,
             "agent_type": agent_type,
+            "model": model,
             "command_sha": attest.command_sha(sha_argv or argv),
         }
         if agent_id:
             rec["agent_id"] = agent_id
         if verdict_sha:
             rec["verdict_sha"] = verdict_sha
+        rec.update(extra)
         attest.write(key, rec)
+
+    def rattest(self, argv, verdict_sha, sha_argv=None, **kw):
+        """Attestation as the guard writes it for a call made by the reuse-reviewer subagent."""
+        kw.setdefault("agent_id", "rev-1")
+        kw.setdefault("model", "claude-opus-4-1")
+        self.attest(
+            argv,
+            "reviewer",
+            agent_type="reuse-reviewer",
+            sha_argv=sha_argv,
+            verdict_sha=verdict_sha,
+            **kw,
+        )
 
     def vbytes(self, cid, v=None, **kw):
         return json.dumps(v if v is not None else self.verdict(cid, **kw)).encode("utf-8")
@@ -126,14 +164,16 @@ class Env:
         payload=None,
         with_attest=True,
         model="model-x",
+        agent_type="main",
+        agent_id=None,
+        manifest_path="m.json",
         **over,
     ):
         m = manifest if manifest is not None else self.manifest(name, type, **over)
         p = payload if payload is not None else self.payload(name, type)
-        argv = ["propose", "m.json", str(p)]
-        self.session(sid, model=model)
+        argv = ["propose", manifest_path, str(p)]
         if with_attest:
-            self.attest(argv, sid)
+            self.attest(argv, sid, agent_type=agent_type, agent_id=agent_id, model=model)
         return lifecycle.propose(m, p, argv=argv)
 
     def verdict(self, cid, verdict="approve-for-human", **over):
@@ -152,12 +192,10 @@ class Env:
         verdict="approve-for-human",
         sid="reviewer",
         agent_type="reuse-reviewer",
-        agent_id=None,
-        model="opus-max",
-        nested=False,
+        agent_id="rev-1",
+        model="claude-opus-4-1",
         v=None,
         with_attest=True,
-        with_session=True,
         raw=None,
         vsha="auto",
     ):
@@ -166,10 +204,10 @@ class Env:
             raw = self.vbytes(cid, v) if v is not None else self.vbytes(cid, verdict=verdict)
         if vsha == "auto":
             vsha = hashlib.sha256(raw).hexdigest()
-        if with_session:
-            self.session(sid, agent_type=agent_type, model=model, nested=nested)
         if with_attest:
-            self.attest(argv, sid, agent_type=agent_type, agent_id=agent_id, verdict_sha=vsha)
+            self.attest(
+                argv, sid, agent_type=agent_type, agent_id=agent_id, verdict_sha=vsha, model=model
+            )
         return lifecycle.review(cid, argv=argv, verdict_bytes=raw)
 
     def reviewed(self, **kw):
@@ -178,17 +216,32 @@ class Env:
         return cid
 
     def approved(self, **kw):
+        """A candidate left in 'approved' (the install after the approval failed)."""
+        cid = self.reviewed(**kw)
+        self.last_cid = cid
+
+        def boom(*a, **k):
+            raise LifecycleError("simulated install failure")
+
+        with self.mp.context() as m:
+            m.setattr(lifecycle, "_install", boom)
+            with pytest.raises(LifecycleError, match="promote"):
+                lifecycle.approve(cid, "alice")
+        assert self.rec(cid)["status"] == "approved"
+        return cid
+
+    def promoted(self, **kw):
+        """approve is approve-and-install: one call leaves the candidate promoted."""
         cid = self.reviewed(**kw)
         self.last_cid = cid
         lifecycle.approve(cid, "alice")
         return cid
 
-    def promoted(self, **kw):
-        cid = self.approved(**kw)
-        lifecycle.promote(cid)
-        return cid
-
     # --- state access
+    def events(self):
+        lines = (self.rhome / "state" / "audit.jsonl").read_text("utf-8").splitlines()
+        return [json.loads(ln) for ln in lines if ln]
+
     def rec(self, cid):
         return json.loads((self.rhome / "state" / "candidates.json").read_text("utf-8"))[cid]
 
@@ -235,6 +288,9 @@ class Env:
 @pytest.fixture
 def env(rhome, tmp_path, monkeypatch):
     e = Env(rhome, tmp_path)
+    e.mp = monkeypatch
+    monkeypatch.setattr(lifecycle, "_reviewer_agent_ok", lambda cwd: (True, ""))
+    monkeypatch.setattr(lifecycle, "_reviewer_model_ok", fake_model_policy)
     monkeypatch.setattr(ledger_api, "get_cluster", e.ledger.get_cluster)
     monkeypatch.setattr(ledger_api, "set_cluster_state", e.ledger.set_cluster_state)
     monkeypatch.setattr(ledger_api, "workspaces", e.ledger.workspaces)
@@ -656,23 +712,32 @@ def test_needs_revision_allows_repropose(env):
 # ------------------------------------------------------------------ review
 def test_review_approve_for_human(env):
     cid = env.propose()
-    env.review(cid, model="opus-max")
+    env.review(cid, model="claude-opus-4-1")
     rec = env.rec(cid)
     assert rec["status"] == "reviewed" and len(rec["review_hash"]) == 64
     review = json.loads((env.cdir(cid) / "review.json").read_text("utf-8"))
     assert review["reviewer"]["session_id"] == "reviewer"
-    assert review["reviewer"]["model"] == "opus-max"
+    assert review["reviewer"]["agent_id"] == "rev-1"
+    assert review["reviewer"]["model"] == "claude-opus-4-1"
     assert review["reviewer"]["agent_type"] == "reuse-reviewer"
     assert review["payload_hash"] == rec["payload_hash"]
 
 
-def test_review_model_comes_from_record_not_reviewer(env):
+def test_review_model_comes_from_attestation_not_verdict_or_sessions(env):
     cid = env.propose()
+    env.session("reviewer", agent_type="reuse-reviewer", model="sessions-table-haiku")
     v = env.verdict(cid, reviewer_model="claimed-best", model="x", reviewer_session="creator")
-    env.review(cid, model="recorded-model", v=v)
+    env.review(cid, model="stamped-opus-5", v=v)
     review = json.loads((env.cdir(cid) / "review.json").read_text("utf-8"))
-    assert review["reviewer"]["model"] == "recorded-model"
+    assert review["reviewer"]["model"] == "stamped-opus-5"
     assert review["reviewer"]["session_id"] == "reviewer"
+
+
+def test_review_needs_no_sessions_table_entry(env):
+    cid = env.propose()
+    assert sessions.get("reviewer") is None
+    env.review(cid)
+    assert env.rec(cid)["status"] == "reviewed"
 
 
 def test_review_revise(env):
@@ -717,10 +782,25 @@ def test_review_no_attestation(env):
         env.review(cid, with_attest=False)
 
 
-def test_review_creator_session(env):
+def test_review_same_session_as_creator_is_allowed(env):
     cid = env.propose(sid="same")
-    with pytest.raises(LifecycleError, match="independen|creator"):
-        env.review(cid, sid="same")
+    env.review(cid, sid="same")
+    assert env.rec(cid)["status"] == "reviewed"
+
+
+def test_review_reviewer_agent_id_equals_creator_agent_id(env):
+    cid = env.propose(agent_id="agent-7")
+    with pytest.raises(LifecycleError, match="creator"):
+        env.review(cid, agent_id="agent-7")
+    assert env.rec(cid)["status"] == "inactive"
+
+
+def test_review_creator_is_subagent_but_different_id_ok(env):
+    cid = env.propose(agent_id="agent-7", agent_type="general-purpose")
+    env.review(cid, agent_id="agent-8")
+    assert env.rec(cid)["status"] == "reviewed"
+    assert env.rec(cid)["creator"]["agent_id"] == "agent-7"
+    assert env.rec(cid)["creator"]["agent_type"] == "general-purpose"
 
 
 @pytest.mark.parametrize("agent_type", ["main", "general-purpose", "", "Reuse-Reviewer"])
@@ -730,30 +810,122 @@ def test_review_wrong_agent_type(env, agent_type):
         env.review(cid, agent_type=agent_type)
 
 
-def test_review_agent_id_present(env):
+@pytest.mark.parametrize("agent_id", [None, "", "  "])
+def test_review_missing_agent_id(env, agent_id):
     cid = env.propose()
-    with pytest.raises(LifecycleError, match="subagent|agent_id"):
-        env.review(cid, agent_id="sub-1")
-
-
-def test_review_nested_alone_does_not_block(env):
-    cid = env.propose()
-    env.review(cid, nested=True)
-    assert env.rec(cid)["status"] == "reviewed"
-    assert env.rec(cid)["reviewer"]["nested"] is True
+    with pytest.raises(LifecycleError, match="agent_id|subagent"):
+        env.review(cid, agent_id=agent_id)
+    assert env.rec(cid)["status"] == "inactive"
 
 
 @pytest.mark.parametrize("model", [None, "", "  "])
-def test_review_missing_recorded_model(env, model):
+def test_review_missing_model(env, model):
     cid = env.propose()
-    with pytest.raises(LifecycleError, match="model"):
+    with pytest.raises(LifecycleError, match="2.1.345"):
         env.review(cid, model=model)
 
 
-def test_review_session_not_recorded(env):
+@pytest.mark.parametrize("model", ["weak-1", "weak-model"])
+def test_review_refused_when_model_policy_says_no(env, model):
     cid = env.propose()
-    with pytest.raises(LifecycleError, match="model|session"):
-        env.review(cid, with_session=False)
+    with pytest.raises(LifecycleError, match="below the author's tier"):
+        env.review(cid, model=model)
+    assert env.rec(cid)["status"] == "inactive"
+
+
+@pytest.mark.parametrize("model", ["claude-big-9", "OTHER", "vendor.Model-X[1m]"])
+def test_review_model_stamped_as_given(env, model):
+    cid = env.propose()
+    env.review(cid, model=model)
+    assert env.rec(cid)["reviewer"]["model"] == model
+
+
+def test_review_policy_receives_reviewer_and_creator_models(env, monkeypatch):
+    cid = env.propose(model="author-model")
+    seen = []
+
+    def spy(r, c):
+        seen.append((r, c))
+        return True, "", False
+
+    monkeypatch.setattr(lifecycle, "_reviewer_model_ok", spy)
+    env.review(cid, model="reviewer-model")
+    assert seen == [("reviewer-model", "author-model")]
+
+
+def test_same_tier_is_recorded_audited_and_shown(env, capsys):
+    cid = env.propose(model="same-model")
+    env.review(cid, model="same-model")
+    rec = env.rec(cid)
+    assert rec["reviewer"]["same_tier"] is True
+    ev = [e for e in env.events() if e["event"] == "reviewed"][-1]["data"]
+    assert ev["same_tier"] is True
+    row = lifecycle.status(cid)[0]
+    assert row["note"] == lifecycle.SAME_TIER_NOTE
+    assert "no stronger model was used" in row["note"]
+    lifecycle._show(rec)
+    assert "same capability tier as the author; no stronger model was used" in (
+        capsys.readouterr().out
+    )
+
+
+def test_stronger_reviewer_has_no_same_tier_note(env, capsys):
+    cid = env.propose(model="author-model")
+    env.review(cid, model="stronger-model")
+    assert env.rec(cid)["reviewer"]["same_tier"] is False
+    assert lifecycle.status(cid)[0]["note"] is None
+    lifecycle._show(env.rec(cid))
+    assert "no stronger model" not in capsys.readouterr().out
+
+
+def test_unknown_creator_model_shows_creator_tier_unknown(env, capsys):
+    cid = env.propose(model="")
+    env.review(cid, model="stronger-model")
+    assert lifecycle.status(cid)[0]["note"] == "creator tier unknown"
+    lifecycle._show(env.rec(cid))
+    assert "creator tier unknown" in capsys.readouterr().out
+
+
+def test_model_policy_seam_forwards_to_models_module(env, monkeypatch):
+    import reusectl_core
+
+    fake = types.ModuleType("reusectl_core.models")
+    fake.reviewer_ok = lambda r, c: (False, f"{r}/{c}", True)
+    monkeypatch.setitem(sys.modules, "reusectl_core.models", fake)
+    monkeypatch.setattr(reusectl_core, "models", fake, raising=False)
+    assert REAL_MODEL_OK("r1", "c1") == (False, "r1/c1", True)
+
+
+def test_review_refused_when_reviewer_definition_shadowed_or_changed(env, monkeypatch):
+    cid = env.propose()
+    seen = []
+
+    def bad(cwd):
+        seen.append(cwd)
+        return False, "project agent shadows reuse-reviewer"
+
+    monkeypatch.setattr(lifecycle, "_reviewer_agent_ok", bad)
+    with pytest.raises(LifecycleError, match="shadows reuse-reviewer"):
+        env.review(cid)
+    assert seen and env.rec(cid)["status"] == "inactive"
+
+
+def test_reviewer_seam_forwards_to_installinfo(env, monkeypatch):
+    """The seam forwards to installinfo.reviewer_agent_ok (lazy import)."""
+    import reusectl_core
+
+    calls = []
+    fake = types.ModuleType("reusectl_core.installinfo")
+
+    def ok(cwd):
+        calls.append(cwd)
+        return False, "manifest hash differs"
+
+    fake.reviewer_agent_ok = ok
+    monkeypatch.setitem(sys.modules, "reusectl_core.installinfo", fake)
+    monkeypatch.setattr(reusectl_core, "installinfo", fake, raising=False)
+    assert REAL_REVIEWER_OK("/some/cwd") == (False, "manifest hash differs")
+    assert calls == ["/some/cwd"]
 
 
 @pytest.mark.parametrize(
@@ -778,8 +950,7 @@ def test_review_verdict_not_dict(env, v):
     cid = env.propose()
     argv = ["review", cid, "v.json"]
     raw = json.dumps(v).encode("utf-8")
-    env.session("reviewer", "reuse-reviewer")
-    env.attest(argv, "reviewer", "reuse-reviewer", verdict_sha=hashlib.sha256(raw).hexdigest())
+    env.rattest(argv, hashlib.sha256(raw).hexdigest())
     with pytest.raises(LifecycleError, match="verdict"):
         lifecycle.review(cid, argv=argv, verdict_bytes=raw)
 
@@ -788,8 +959,7 @@ def test_review_verdict_not_dict(env, v):
 def test_review_verdict_bytes_unparsable(env, raw):
     cid = env.propose()
     argv = ["review", cid, "v.json"]
-    env.session("reviewer", "reuse-reviewer")
-    env.attest(argv, "reviewer", "reuse-reviewer", verdict_sha="0" * 64)
+    env.rattest(argv, "0" * 64)
     with pytest.raises(LifecycleError, match="verdict"):
         lifecycle.review(cid, argv=argv, verdict_bytes=raw)
 
@@ -803,7 +973,7 @@ def test_review_blocking_not_list(env):
 def test_review_attestation_replay_refused(env):
     cid = env.propose()
     with pytest.raises(LifecycleError):
-        env.review(cid, sid="creator")  # refused after the attestation was consumed
+        env.review(cid, agent_type="main")  # refused after the attestation was consumed
     argv = ["review", cid, "v.json"]
     with pytest.raises(LifecycleError, match="attest"):
         lifecycle.review(cid, argv=argv, verdict_bytes=env.vbytes(cid))
@@ -817,37 +987,163 @@ def test_review_unknown_and_malformed_ids(env):
 
 def test_review_command_sha_mismatch(env):
     cid = env.propose()
-    env.session("reviewer", "reuse-reviewer")
     argv = ["review", cid, "v.json"]
-    env.attest(argv, "reviewer", "reuse-reviewer", sha_argv=["review", cid, "other.json"])
+    env.rattest(argv, None, sha_argv=["review", cid, "other.json"])
     with pytest.raises(LifecycleError, match="attest"):
         lifecycle.review(cid, argv=argv, verdict_bytes=env.vbytes(cid))
 
 
 # ------------------------------------------------------------------ approve
 def test_approve_ok_and_output(env, capsys):
-    cid = env.reviewed(model="creator-model")
+    cid = env.reviewed(model="creator-model", agent_id="cre-9")
     say_id(env, cid)
     lifecycle.approve(cid, "alice")
     out = capsys.readouterr().out
     rec = env.rec(cid)
-    assert rec["status"] == "approved"
+    assert rec["status"] == "promoted"  # approve is approve-and-install
     assert rec["approval"]["by"] == "alice"
+    assert env.target(cid).is_dir() and rec["promoted_hash"] == rec["payload_hash"]
     for s in (
         "creator",
         "reviewer",
-        "opus-max",
+        "claude-opus-4-1",
         "creator-model",
         "reuse-reviewer",
+        "cre-9",
+        "rev-1",
         cid,
         rec["payload_hash"],
         rec["target"],
         "SKILL.md",
-        "nested",
-        "False",
     ):
         assert s in out, s
     assert "UTC" in out or "Z" in out
+    assert "Restart Claude Code" in out
+
+
+def test_approve_asks_once_with_install_wording(env, monkeypatch):
+    cid = env.reviewed()
+    prompts = []
+
+    def ask(prompt=""):
+        prompts.append(prompt)
+        return cid
+
+    monkeypatch.setattr("builtins.input", ask)
+    lifecycle.approve(cid, "alice")
+    assert len(prompts) == 1
+    assert f"approve and install to {env.target(cid)}" in prompts[0]
+    assert env.rec(cid)["status"] == "promoted"
+
+
+def test_approve_audit_has_approved_then_promoted(env):
+    cid = env.promoted()
+    events = [e for e in env.events() if e["data"].get("id") == cid]
+    names = [e["event"] for e in events]
+    assert names.index("approved") < names.index("promoted")
+    assert audit.verify()[0]
+
+
+def test_approve_target_exists_refused_before_confirmation(env, monkeypatch):
+    cid = env.reviewed()
+    t = env.target(cid)
+    t.mkdir(parents=True)
+    (t / "mine.md").write_text("mine", "utf-8")
+
+    def never(prompt=""):
+        raise AssertionError("must not ask for confirmation")
+
+    monkeypatch.setattr("builtins.input", never)
+    with pytest.raises(LifecycleError, match="exists"):
+        lifecycle.approve(cid, "alice")
+    assert env.rec(cid)["status"] == "reviewed"
+    assert (t / "mine.md").read_text("utf-8") == "mine"
+
+
+def test_approve_collision_refused_before_confirmation(env, monkeypatch):
+    cid = env.reviewed()
+    (env.claude / "agents").mkdir(parents=True)
+    (env.claude / "agents" / "demo.md").write_text("x", "utf-8")
+
+    def never(prompt=""):
+        raise AssertionError("must not ask for confirmation")
+
+    monkeypatch.setattr("builtins.input", never)
+    with pytest.raises(LifecycleError, match="collision"):
+        lifecycle.approve(cid, "alice")
+    assert env.rec(cid)["status"] == "reviewed"
+
+
+def test_approve_install_failure_keeps_approval_and_payload(env, monkeypatch):
+    cid = env.reviewed()
+    say_id(env, cid)
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(lifecycle.shutil, "copytree", boom)
+        with pytest.raises(LifecycleError) as ei:
+            lifecycle.approve(cid, "alice")
+    assert f"promote {cid}" in str(ei.value) and "approved" in str(ei.value)
+    rec = env.rec(cid)
+    assert rec["status"] == "approved" and rec["approval"]["by"] == "alice"
+    assert (env.cdir(cid) / "payload" / "SKILL.md").is_file()  # kept for the retry
+    assert not env.target(cid).exists()
+    names = [e["event"] for e in env.events()]
+    assert "approved" in names and "promoted" not in names
+    lifecycle.promote(cid)  # the retry command
+    assert env.rec(cid)["status"] == "promoted" and env.target(cid).is_dir()
+    assert [e for e in env.events() if e["event"] == "promoted"][-1]["data"]["adopted"] is False
+
+
+def test_crash_after_install_before_record_is_adopted_by_promote(env, monkeypatch):
+    cid = env.reviewed()
+    say_id(env, cid)
+    real = lifecycle._commit
+
+    def crash_on_promote(c, cmd, new, **kw):
+        if cmd == "promote":
+            raise OSError("power cut")
+        return real(c, cmd, new, **kw)
+
+    monkeypatch.setattr(lifecycle, "_commit", crash_on_promote)
+    with pytest.raises(LifecycleError, match=f"promote {cid}"):
+        lifecycle.approve(cid, "alice")
+    monkeypatch.setattr(lifecycle, "_commit", real)
+    assert env.rec(cid)["status"] == "approved"
+    t = env.target(cid)
+    assert t.is_dir()  # installed but never recorded
+    lifecycle.promote(cid)
+    rec = env.rec(cid)
+    assert rec["status"] == "promoted" and rec["promoted_hash"] == rec["payload_hash"]
+    assert hashing.tree_hash(t) == rec["payload_hash"]
+    assert env.ledger.calls[-1] == ("c1", "done", False)
+    assert "promoted" in [e["event"] for e in env.events()]
+    assert [e for e in env.events() if e["event"] == "promoted"][-1]["data"]["adopted"] is True
+    lifecycle.rollback(cid)  # and it is a normal promoted asset afterwards
+    assert not t.exists()
+
+
+def test_promote_does_not_adopt_a_different_target(env):
+    cid = env.approved()
+    say_id(env, cid)
+    t = env.target(cid)
+    t.mkdir(parents=True)
+    (t / "SKILL.md").write_text("not the payload", "utf-8")
+    with pytest.raises(LifecycleError, match="exists"):
+        lifecycle.promote(cid)
+    assert (t / "SKILL.md").read_text("utf-8") == "not the payload"
+    assert env.rec(cid)["status"] == "approved"
+
+
+def test_adopted_target_with_extra_file_is_not_adopted(env):
+    cid = env.approved()
+    say_id(env, cid)
+    shutil.copytree(env.cdir(cid) / "payload", env.target(cid))
+    (env.target(cid) / "extra.md").write_text("e", "utf-8")
+    with pytest.raises(LifecycleError, match="exists"):
+        lifecycle.promote(cid)
 
 
 def test_approve_wrong_id_aborts(env):
@@ -1356,9 +1652,8 @@ LEGAL = {
 def _call(env, cmd, cid):
     if cmd == "review":
         argv = ["review", cid, "v.json"]
-        env.session("reviewer", "reuse-reviewer")
         raw = b'{"hash": "0", "verdict": "approve-for-human"}'
-        env.attest(argv, "reviewer", "reuse-reviewer", verdict_sha=hashlib.sha256(raw).hexdigest())
+        env.rattest(argv, hashlib.sha256(raw).hexdigest())
         return lifecycle.review(cid, argv=argv, verdict_bytes=raw)
     if cmd == "approve":
         return lifecycle.approve(cid, "alice")
@@ -1383,9 +1678,8 @@ def test_every_state_command_pair(env, status, cmd):
 def test_review_illegal_state_does_not_burn_attestation(env):
     cid = env.inject("approved")
     argv = ["review", cid, "v.json"]
-    env.session("reviewer", "reuse-reviewer")
     raw = b'{"hash": "0", "verdict": "reject"}'
-    env.attest(argv, "reviewer", "reuse-reviewer", verdict_sha=hashlib.sha256(raw).hexdigest())
+    env.rattest(argv, hashlib.sha256(raw).hexdigest())
     with pytest.raises(LifecycleError):
         lifecycle.review(cid, argv=argv, verdict_bytes=raw)
     assert attest.peek_fresh(lifecycle.attest_key(argv)) is not None
@@ -1554,8 +1848,7 @@ def test_review_verdict_positional_bytes_also_accepted(env):
     cid = env.propose()
     raw = env.vbytes(cid)
     argv = ["review", cid, "v.json"]
-    env.session("reviewer", "reuse-reviewer")
-    env.attest(argv, "reviewer", "reuse-reviewer", verdict_sha=hashlib.sha256(raw).hexdigest())
+    env.rattest(argv, hashlib.sha256(raw).hexdigest())
     lifecycle.review(cid, raw, argv=argv)
     assert env.rec(cid)["status"] == "reviewed"
 
@@ -1762,3 +2055,633 @@ def test_approve_shows_verdict_and_findings(env, capsys):
     lifecycle.approve(cid, "alice")
     out = capsys.readouterr().out
     assert "approve-for-human" in out and "B-ITEM" in out and "NB-ITEM" in out
+
+
+# ------------------------------------------------------------------ propose identity
+def test_propose_records_creator_identity_from_attestation(env):
+    cid = env.propose(agent_id="ag-3", agent_type="general-purpose", model="claude-sonnet-5-5")
+    c = env.rec(cid)["creator"]
+    assert c["agent_id"] == "ag-3" and c["agent_type"] == "general-purpose"
+    assert c["model"] == "claude-sonnet-5-5" and c["session_id"] == "creator"
+
+
+def test_propose_model_not_read_from_sessions_table(env):
+    p = env.payload()
+    argv = ["propose", "m.json", str(p)]
+    env.session("creator", model="sessions-table-model")
+    env.attest(argv, "creator", model="stamped-model")
+    cid = lifecycle.propose(env.manifest(), p, argv=argv)
+    assert env.rec(cid)["creator"]["model"] == "stamped-model"
+
+
+def test_propose_refused_for_the_reviewer_agent(env):
+    with pytest.raises(LifecycleError, match="reuse-reviewer"):
+        env.propose(agent_type="reuse-reviewer", agent_id="rev-1")
+    assert lifecycle.status() == []
+    assert env.ledger.clusters["c1"]["state"] == "signaled"
+
+
+# ------------------------------------------------------------------ audit / status / display
+def test_audit_reviewed_records_agent_id(env):
+    cid = env.propose()
+    raw = env.vbytes(cid)
+    argv = ["review", cid, "v.json"]
+    env.rattest(argv, hashlib.sha256(raw).hexdigest())
+    lifecycle.review(cid, argv=argv, verdict_bytes=raw)
+    ev = [e for e in env.events() if e["event"] == "reviewed"][-1]["data"]
+    assert ev["agent_id"] == "rev-1" and "prompt_sha" not in ev
+    assert ev["model"] == "claude-opus-4-1"
+
+
+def test_audit_reviewed_has_no_prompt_hash(env):
+    cid = env.propose()
+    env.review(cid)
+    ev = [e for e in env.events() if e["event"] == "reviewed"][-1]["data"]
+    assert ev["agent_id"] == "rev-1" and "prompt_sha" not in ev
+
+
+def test_status_shows_agent_ids_and_models(env):
+    cid = env.propose(agent_id="cre-1", model="claude-sonnet-5-5")
+    env.review(cid, agent_id="rev-5", model="claude-opus-4-1")
+    row = lifecycle.status(cid)[0]
+    assert row["creator_agent_id"] == "cre-1" and row["creator_model"] == "claude-sonnet-5-5"
+    assert row["reviewer_agent_id"] == "rev-5" and row["reviewer_model"] == "claude-opus-4-1"
+    assert row["reviewer_session"] == "reviewer" and row["creator_session"] == "creator"
+
+
+def test_show_lists_agent_id_and_model(env, capsys):
+    cid = env.propose(agent_id="cre-1", model="claude-sonnet-5-5")
+    env.review(cid, agent_id="rev-5")
+    lifecycle._show(env.rec(cid))
+    out = capsys.readouterr().out
+    assert "agent_id=cre-1" in out and "agent_id=rev-5" in out
+    assert "model=claude-sonnet-5-5" in out and "model=claude-opus-4-1" in out
+
+
+# ------------------------------------------------------------------ cleanup
+def _tmp_candidate(env, name="demo", type="skill", **kw):
+    """Propose with the payload and manifest living under REUSE_HOME/tmp (as the skill does)."""
+    payload = env.payload(name, type, in_home_tmp=True)
+    mpath = env.rhome / "tmp" / f"{name}.manifest.json"
+    mpath.write_text("{}", "utf-8")
+    cid = env.propose(name, type, payload=payload, manifest_path=str(mpath), **kw)
+    return cid, payload, mpath
+
+
+def _stage_review_file(env, cid):
+    f = env.rhome / "tmp" / f"review-{cid}.json"
+    f.write_text("{}", "utf-8")
+    return f
+
+
+def test_cleanup_after_install_removes_tmp_sources_and_payload(env, capsys):
+    cid, payload, mpath = _tmp_candidate(env)
+    env.review(cid)
+    rfile = _stage_review_file(env, cid)
+    say_id(env, cid)
+    lifecycle.approve(cid, "alice")
+    assert env.rec(cid)["status"] == "promoted"
+    assert not payload.exists() and not mpath.exists() and not rfile.exists()
+    assert not (env.cdir(cid) / "payload").exists()
+    assert not (env.rhome / "staging" / cid).exists()
+    # record, manifest, review and audit remain
+    assert (env.cdir(cid) / "manifest.json").is_file() and (env.cdir(cid) / "review.json").is_file()
+    assert audit.verify()[0] and env.rec(cid)["promoted_hash"]
+    assert "warning" not in capsys.readouterr().err
+    # other tmp files are untouched
+    other = env.rhome / "tmp" / "unrelated.txt"
+    assert not other.exists()
+
+
+def test_cleanup_leaves_unrelated_tmp_files(env):
+    cid, payload, mpath = _tmp_candidate(env)
+    keep = env.rhome / "tmp" / "unrelated.txt"
+    keep.write_text("keep", "utf-8")
+    sibling = env.rhome / "tmp" / "other-payload"
+    sibling.mkdir()
+    (sibling / "f.md").write_text("x", "utf-8")
+    env.review(cid)
+    say_id(env, cid)
+    lifecycle.approve(cid, "alice")
+    assert keep.read_text("utf-8") == "keep" and (sibling / "f.md").exists()
+
+
+def test_cleanup_after_human_reject(env):
+    cid, payload, mpath = _tmp_candidate(env)
+    env.review(cid)
+    rfile = _stage_review_file(env, cid)
+    say_id(env, cid)
+    lifecycle.reject(cid, "not needed")
+    assert env.rec(cid)["status"] == "rejected"
+    assert not payload.exists() and not mpath.exists() and not rfile.exists()
+    assert not (env.cdir(cid) / "payload").exists()
+    assert env.rec(cid)["reject_reason"] == "not needed"
+
+
+def test_cleanup_after_reviewer_reject_verdict(env):
+    cid, payload, mpath = _tmp_candidate(env)
+    env.review(cid, "reject")
+    assert env.rec(cid)["status"] == "rejected"
+    assert not payload.exists() and not mpath.exists()
+    assert not (env.cdir(cid) / "payload").exists()
+    assert (env.cdir(cid) / "review.json").is_file()
+
+
+def test_needs_revision_keeps_payload_until_later_reject(env):
+    cid, payload, mpath = _tmp_candidate(env)
+    env.review(cid, "revise")
+    assert env.rec(cid)["status"] == "needs-revision"
+    assert payload.is_dir() and mpath.is_file() and (env.cdir(cid) / "payload").is_dir()
+    say_id(env, cid)
+    lifecycle.reject(cid, "stale")
+    assert not payload.exists() and not mpath.exists()
+    assert not (env.cdir(cid) / "payload").exists()
+
+
+def test_cleanup_never_deletes_payload_outside_reuse_tmp(env, capsys):
+    outside = env.payload("demo", "skill")  # tmp_path/tmp/..., not REUSE_HOME/tmp
+    cid = env.propose(payload=outside)
+    env.review(cid)
+    say_id(env, cid)
+    lifecycle.approve(cid, "alice")
+    assert env.rec(cid)["status"] == "promoted"  # a cleanup refusal never undoes the decision
+    assert (outside / "SKILL.md").is_file()
+    assert "warning" in capsys.readouterr().err
+    assert not (env.cdir(cid) / "payload").exists()  # our own copy is still removed
+
+
+def test_cleanup_refuses_symlinked_recorded_path(env, capsys):
+    cid, payload, mpath = _tmp_candidate(env)
+    env.review(cid)
+    victim = env.tmp / "victim"
+    victim.mkdir()
+    (victim / "keep.md").write_text("keep", "utf-8")
+    lnk = env.rhome / "tmp" / "lnk"
+    link(victim, lnk, True)
+    env.edit_state(cid, cleanup=[str(lnk)])
+    say_id(env, cid)
+    lifecycle.approve(cid, "alice")
+    assert (victim / "keep.md").read_text("utf-8") == "keep"
+    assert os.path.lexists(lnk)
+    assert "warning" in capsys.readouterr().err
+    assert env.rec(cid)["status"] == "promoted"
+
+
+def test_cleanup_refuses_path_through_a_symlinked_parent(env, capsys):
+    cid, payload, mpath = _tmp_candidate(env)
+    env.review(cid)
+    victim = env.tmp / "victim"
+    victim.mkdir()
+    (victim / "keep.md").write_text("keep", "utf-8")
+    lnk = env.rhome / "tmp" / "lnkdir"
+    link(victim, lnk, True)
+    env.edit_state(cid, cleanup=[str(lnk / "keep.md")])
+    say_id(env, cid)
+    lifecycle.approve(cid, "alice")
+    assert (victim / "keep.md").read_text("utf-8") == "keep"
+    assert "warning" in capsys.readouterr().err
+
+
+def test_cleanup_refuses_tmp_root_itself_and_dotdot(env, capsys):
+    cid, payload, mpath = _tmp_candidate(env)
+    env.review(cid)
+    sneaky = str(env.rhome / "tmp" / ".." / "state")
+    env.edit_state(cid, cleanup=[str(env.rhome / "tmp"), sneaky, str(env.rhome / "state")])
+    say_id(env, cid)
+    lifecycle.approve(cid, "alice")
+    assert (env.rhome / "tmp").is_dir() and (env.rhome / "state" / "candidates.json").is_file()
+    assert payload.is_dir()  # not in the (overwritten) list, so untouched
+    assert capsys.readouterr().err.count("warning") >= 3
+
+
+def test_cleanup_refuses_payload_tree_containing_a_link(env, capsys):
+    cid, payload, mpath = _tmp_candidate(env)
+    env.review(cid)
+    victim = env.tmp / "victim"
+    victim.mkdir()
+    (victim / "keep.md").write_text("keep", "utf-8")
+    link(victim, payload / "sub", True)
+    say_id(env, cid)
+    # the planted link is outside the hashed candidate copy, so install itself succeeds
+    lifecycle.approve(cid, "alice")
+    assert (victim / "keep.md").read_text("utf-8") == "keep"
+    assert payload.exists() and "warning" in capsys.readouterr().err
+
+
+def test_cleanup_failure_is_a_warning_not_an_error(env, monkeypatch, capsys):
+    cid, payload, mpath = _tmp_candidate(env)
+    env.review(cid)
+    say_id(env, cid)
+
+    real = shutil.rmtree
+
+    state_tmp = lifecycle.paths.home() / "tmp"
+
+    def boom(path, *a, **k):
+        try:
+            Path(path).relative_to(state_tmp)
+        except ValueError:  # not inside the state home's tmp folder: delete for real
+            return real(path, *a, **k)
+        raise OSError("locked")
+
+    monkeypatch.setattr(lifecycle.shutil, "rmtree", boom)
+    lifecycle.approve(cid, "alice")
+    assert env.rec(cid)["status"] == "promoted" and env.target(cid).is_dir()
+    assert "warning" in capsys.readouterr().err
+    assert "promoted" in [e["event"] for e in env.events()]
+
+
+def test_cleanup_failure_on_reject_keeps_the_rejection(env, monkeypatch, capsys):
+    cid, payload, mpath = _tmp_candidate(env)
+    say_id(env, cid)
+    monkeypatch.setattr(lifecycle.shutil, "rmtree", lambda *a, **k: (_ for _ in ()).throw(OSError))
+    lifecycle.reject(cid, "no")
+    assert env.rec(cid)["status"] == "rejected"
+    assert "warning" in capsys.readouterr().err
+
+
+def test_no_cleanup_when_install_fails(env, monkeypatch):
+    cid, payload, mpath = _tmp_candidate(env)
+    env.review(cid)
+    say_id(env, cid)
+    monkeypatch.setattr(
+        lifecycle.shutil, "copytree", lambda *a, **k: (_ for _ in ()).throw(OSError)
+    )
+    with pytest.raises(LifecycleError):
+        lifecycle.approve(cid, "alice")
+    assert payload.is_dir() and mpath.is_file() and (env.cdir(cid) / "payload").is_dir()
+
+
+def test_missing_payload_is_tolerated_by_show_hash_status(env, capsys):
+    cid = env.promoted()
+    assert not (env.cdir(cid) / "payload").exists()
+    lifecycle._show(env.rec(cid))
+    assert cid in capsys.readouterr().out
+    with pytest.raises(LifecycleError, match="payload"):
+        lifecycle.hash_of(cid)
+    assert lifecycle.status(cid)[0]["status"] == "promoted"
+    assert lifecycle.status()[0]["id"] == cid
+
+
+def test_rollback_works_after_payload_cleanup(env):
+    cid = env.promoted()
+    assert not (env.cdir(cid) / "payload").exists()
+    say_id(env, cid)
+    lifecycle.rollback(cid)
+    assert env.rec(cid)["status"] == "rolled-back" and not env.target(cid).exists()
+
+
+def test_cleanup_helper_is_safe_without_recorded_paths(env):
+    cid = env.promoted()
+    rec = env.rec(cid)
+    rec.pop("cleanup", None)
+    lifecycle._cleanup(rec)  # idempotent, nothing to do, no exception
+
+
+# ------------------------------------------------------------------ dialog attestations
+def _real_human(monkeypatch, tty):
+    class Stdin(io.StringIO):
+        def isatty(self):
+            return tty
+
+    monkeypatch.setattr(lifecycle, "require_human", REAL_REQUIRE_HUMAN)
+    monkeypatch.setattr("sys.stdin", Stdin(""))
+
+
+def _no_input(monkeypatch):
+    def never(prompt=""):
+        raise AssertionError("no typed confirmation expected")
+
+    monkeypatch.setattr("builtins.input", never)
+
+
+def _att(sub, cid, extra=(), **over):
+    argv = [sub, cid, *extra]
+    rec = {
+        "session_id": "s-main",
+        "agent_type": "",
+        "agent_id": "",
+        "model": "claude-sonnet-5-5",
+        "command_sha": attest.command_sha(argv),
+    }
+    rec.update(over)
+    attest.write(attest.key_for(sub, cid), rec)
+    return argv
+
+
+def _rb_attest(cid, **over):
+    return _att("rollback", cid, **over)
+
+
+def test_attest_key_for_rollback():
+    for sub in ("approve", "reject", "rollback"):
+        assert lifecycle.attest_key([sub, "cid1"]) == attest.key_for(sub, "cid1")
+    with pytest.raises(LifecycleError):
+        lifecycle.attest_key(["approve"])
+    with pytest.raises(LifecycleError):
+        lifecycle.attest_key(["rollback"])
+
+
+def test_rollback_with_fresh_guard_attestation_needs_no_tty_or_typing(env, monkeypatch, capsys):
+    cid = env.promoted()
+    argv = _rb_attest(cid)
+    _real_human(monkeypatch, tty=False)
+    _no_input(monkeypatch)
+    t = env.target(cid)
+    lifecycle.rollback(cid, argv=argv)
+    assert not t.exists() and env.rec(cid)["status"] == "rolled-back"
+    assert env.ledger.calls[-1] == ("c1", "counting", True)
+    ev = [e for e in env.events() if e["event"] == "rolled-back"][-1]["data"]
+    assert ev["via"] == "session" and ev["removed"] is True
+    assert "rolled back" in capsys.readouterr().out
+    assert attest.peek_fresh(attest.key_for("rollback", cid)) is None  # single use
+    assert list((env.rhome / "state" / "attest" / "used").glob("rollback-*"))
+
+
+def test_rollback_in_terminal_logs_via_terminal(env):
+    cid = env.promoted()
+    say_id(env, cid)
+    lifecycle.rollback(cid)
+    ev = [e for e in env.events() if e["event"] == "rolled-back"][-1]["data"]
+    assert ev["via"] == "terminal"
+
+
+def test_rollback_without_attestation_or_tty_refused(env, monkeypatch):
+    cid = env.promoted()
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError, match="interactive"):
+        lifecycle.rollback(cid, argv=["rollback", cid])
+    assert env.target(cid).exists() and env.rec(cid)["status"] == "promoted"
+
+
+def test_rollback_expired_attestation_refused(env, monkeypatch):
+    cid = env.promoted()
+    argv = _rb_attest(cid, ts=time.time() - 7200)
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError, match="interactive"):
+        lifecycle.rollback(cid, argv=argv)
+    assert env.target(cid).exists()
+
+
+def test_rollback_attestation_for_another_candidate_refused(env, monkeypatch):
+    cid = env.promoted()
+    other = "20260101-abcdef"
+    _rb_attest(other)
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError):
+        lifecycle.rollback(cid, argv=["rollback", cid])
+    assert env.target(cid).exists()
+
+
+def test_rollback_attestation_command_sha_mismatch_refused(env, monkeypatch):
+    cid = env.promoted()
+    _rb_attest(cid, command_sha=attest.command_sha(["rollback", "other"]))
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError, match="attest"):
+        lifecycle.rollback(cid, argv=["rollback", cid])
+    assert env.target(cid).exists() and env.rec(cid)["status"] == "promoted"
+
+
+def test_rollback_attestation_cannot_be_replayed(env, monkeypatch):
+    a = env.promoted()
+    argv = _rb_attest(a)
+    _real_human(monkeypatch, tty=False)
+    _no_input(monkeypatch)
+    lifecycle.rollback(a, argv=argv)
+    env.ledger.clusters["c1"] = {"id": "c1", "state": "signaled"}
+    with monkeypatch.context() as m:
+        m.setattr(lifecycle, "require_human", lambda: None)
+        m.setattr("builtins.input", lambda prompt="": env.last_cid)
+        b = env.promoted(name="second")
+    # replaying a's attestation (same file name pattern is for a only) cannot roll b back
+    with pytest.raises(LifecycleError):
+        lifecycle.rollback(b, argv=argv)
+    assert env.target(b).exists()
+
+
+def test_rollback_via_session_still_refuses_modified_target(env, monkeypatch):
+    cid = env.promoted()
+    (env.target(cid) / "SKILL.md").write_text("user edit", "utf-8")
+    argv = _rb_attest(cid)
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError, match="modified"):
+        lifecycle.rollback(cid, argv=argv)
+    assert (env.target(cid) / "SKILL.md").read_text("utf-8") == "user edit"
+    assert env.rec(cid)["status"] == "promoted"
+
+
+def test_rollback_via_session_still_refuses_symlinked_target(env, monkeypatch):
+    cid = env.promoted()
+    t = env.target(cid)
+    real = env.tmp / "moved"
+    shutil.move(str(t), str(real))
+    link(real, t, True)
+    argv = _rb_attest(cid)
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError):
+        lifecycle.rollback(cid, argv=argv)
+    assert real.exists()
+
+
+def test_rollback_via_session_refuses_tampered_state_target(env, monkeypatch, tmp_path):
+    cid = env.promoted()
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "x.md").write_text("keep", "utf-8")
+    env.edit_state(cid, target=str(victim))
+    argv = _rb_attest(cid)
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError):
+        lifecycle.rollback(cid, argv=argv)
+    assert (victim / "x.md").exists()
+
+
+def test_rollback_via_session_wrong_state_refused(env, monkeypatch):
+    cid = env.reviewed()
+    argv = _rb_attest(cid)
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError, match="status"):
+        lifecycle.rollback(cid, argv=argv)
+    assert env.rec(cid)["status"] == "reviewed"
+
+
+def test_rollback_with_tty_still_requires_typed_confirmation(env, monkeypatch):
+    """A live terminal never takes the attestation shortcut: the typed id stays mandatory."""
+    cid = env.promoted()
+    argv = _rb_attest(cid)
+    _real_human(monkeypatch, tty=True)
+    env.answers.append("nope")
+    with pytest.raises(LifecycleError, match="abort"):
+        lifecycle.rollback(cid, argv=argv)
+    assert env.target(cid).exists()
+    assert attest.peek_fresh(attest.key_for("rollback", cid)) is not None  # not consumed
+
+
+def test_rollback_target_gone_via_session(env, monkeypatch):
+    cid = env.promoted()
+    shutil.rmtree(env.target(cid))
+    argv = _rb_attest(cid)
+    _real_human(monkeypatch, tty=False)
+    lifecycle.rollback(cid, argv=argv)
+    ev = [e for e in env.events() if e["event"] == "rolled-back"][-1]["data"]
+    assert ev["via"] == "session" and ev["removed"] is False
+
+
+def test_promote_still_needs_a_terminal_even_with_an_attestation(env, monkeypatch):
+    cid = env.approved()
+    _att("promote", cid)
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError, match="interactive"):
+        lifecycle.promote(cid)
+    assert not env.target(cid).exists()
+
+
+# ------------------------------------------------------------------ approve / reject via a dialog
+def _call_sub(sub, cid, argv, by=None, reason="why", **kw):
+    if sub == "approve":
+        return lifecycle.approve(cid, by, argv=argv, **kw)
+    if sub == "reject":
+        return lifecycle.reject(cid, reason, argv=argv)
+    return lifecycle.rollback(cid, argv=argv)
+
+
+def test_attested_approve_installs_without_tty_or_typing(env, monkeypatch, capsys):
+    cid = env.reviewed()
+    argv = _att("approve", cid)
+    _real_human(monkeypatch, tty=False)
+    _no_input(monkeypatch)
+    monkeypatch.setattr(lifecycle.getpass, "getuser", lambda: "bob")
+    lifecycle.approve(cid, None, argv=argv)
+    rec = env.rec(cid)
+    assert rec["status"] == "promoted" and env.target(cid).is_dir()
+    assert rec["approval"]["by"] == "bob (os_user=bob, via=session)"
+    ev = [e for e in env.events() if e["event"] == "approved"][-1]["data"]
+    assert ev["via"] == "session" and "via=session" in ev["by"]
+    assert attest.peek_fresh(attest.key_for("approve", cid)) is None
+    assert "Restart Claude Code" in capsys.readouterr().out
+
+
+def test_attested_approve_uses_given_name_with_os_user(env, monkeypatch):
+    cid = env.reviewed()
+    argv = _att("approve", cid, ("--by", "Alice"))
+    _real_human(monkeypatch, tty=False)
+    _no_input(monkeypatch)
+    lifecycle.approve(cid, "Alice", argv=argv, os_user="bob")
+    assert env.rec(cid)["approval"]["by"] == "Alice (os_user=bob, via=session)"
+
+
+def test_terminal_approve_records_via_terminal(env):
+    cid = env.reviewed()
+    say_id(env, cid)
+    lifecycle.approve(cid, "alice", os_user="bob")
+    assert env.rec(cid)["approval"]["by"] == "alice (os_user=bob)"
+    ev = [e for e in env.events() if e["event"] == "approved"][-1]["data"]
+    assert ev["via"] == "terminal"
+
+
+@pytest.mark.parametrize("sub", ["approve", "reject"])
+def test_call_without_attestation_or_tty_refused(env, monkeypatch, sub):
+    cid = env.reviewed()
+    _real_human(monkeypatch, tty=False)
+    argv = [sub, cid] + (["why"] if sub == "reject" else [])
+    with pytest.raises(LifecycleError, match="interactive"):
+        _call_sub(sub, cid, argv)
+    assert env.rec(cid)["status"] == "reviewed"
+
+
+@pytest.mark.parametrize("sub", ["approve", "reject", "rollback"])
+@pytest.mark.parametrize("defect", ["expired", "wrong-key", "wrong-sha"])
+def test_defective_attestation_refused(env, monkeypatch, sub, defect):
+    cid = env.promoted() if sub == "rollback" else env.reviewed()
+    extra = ("why",) if sub == "reject" else ()
+    argv = [sub, cid, *extra]
+    if defect == "expired":
+        _att(sub, cid, extra, ts=time.time() - 7200)
+    elif defect == "wrong-key":
+        _att(sub, "20260101-abcdef", extra)
+    else:
+        _att(sub, cid, extra, command_sha=attest.command_sha([sub, cid, "other"]))
+    _real_human(monkeypatch, tty=False)
+    before = env.rec(cid)["status"]
+    with pytest.raises(LifecycleError):
+        _call_sub(sub, cid, argv)
+    assert env.rec(cid)["status"] == before
+
+
+@pytest.mark.parametrize("sub", ["approve", "reject"])
+def test_attestation_is_single_use(env, monkeypatch, sub):
+    cid = env.reviewed()
+    extra = ("why",) if sub == "reject" else ()
+    argv = _att(sub, cid, extra)
+    _real_human(monkeypatch, tty=False)
+    _no_input(monkeypatch)
+    _call_sub(sub, cid, argv)
+    assert attest.peek_fresh(attest.key_for(sub, cid)) is None
+    assert list((env.rhome / "state" / "attest" / "used").glob(f"{sub}-*"))
+    with pytest.raises(LifecycleError):  # replay (state also forbids it)
+        _call_sub(sub, cid, argv)
+
+
+def test_attested_approve_still_checks_hashes(env, monkeypatch):
+    cid = env.reviewed()
+    argv = _att("approve", cid)
+    (env.cdir(cid) / "payload" / "SKILL.md").write_text("tampered", "utf-8")
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError, match="payload"):
+        lifecycle.approve(cid, None, argv=argv)
+    assert env.rec(cid)["status"] == "reviewed" and not env.target(cid).exists()
+
+
+def test_attested_approve_still_checks_state_and_target(env, monkeypatch):
+    cid = env.reviewed()
+    argv = _att("approve", cid)
+    env.target(cid).mkdir(parents=True)
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError, match="exists"):
+        lifecycle.approve(cid, None, argv=argv)
+    other = env.inject("inactive", "20260102-abcdef")
+    argv2 = _att("approve", other)
+    with pytest.raises(LifecycleError, match="status"):
+        lifecycle.approve(other, None, argv=argv2)
+
+
+def test_attested_reject(env, monkeypatch):
+    cid = env.reviewed()
+    argv = _att("reject", cid, ("not needed",))
+    _real_human(monkeypatch, tty=False)
+    _no_input(monkeypatch)
+    lifecycle.reject(cid, "not needed", argv=argv)
+    assert env.rec(cid)["status"] == "rejected" and env.rec(cid)["reject_reason"] == "not needed"
+    ev = [e for e in env.events() if e["event"] == "rejected"][-1]["data"]
+    assert ev["via"] == "session"
+    assert env.ledger.calls[-1] == ("c1", "counting", True)
+
+
+def test_attested_reject_reason_is_bound_by_command_sha(env, monkeypatch):
+    cid = env.reviewed()
+    _att("reject", cid, ("the reason the dialog showed",))
+    _real_human(monkeypatch, tty=False)
+    with pytest.raises(LifecycleError, match="attest"):
+        lifecycle.reject(cid, "other", argv=["reject", cid, "other"])
+    assert env.rec(cid)["status"] == "reviewed"
+
+
+def test_terminal_reject_records_via_terminal(env):
+    cid = env.reviewed()
+    say_id(env, cid)
+    lifecycle.reject(cid, "no")
+    ev = [e for e in env.events() if e["event"] == "rejected"][-1]["data"]
+    assert ev["via"] == "terminal"
+
+
+@pytest.mark.parametrize("sub", ["approve", "reject"])
+def test_tty_never_takes_the_attestation_shortcut(env, monkeypatch, sub):
+    cid = env.reviewed()
+    extra = ("why",) if sub == "reject" else ()
+    argv = _att(sub, cid, extra)
+    _real_human(monkeypatch, tty=True)
+    env.answers.append("wrong")
+    with pytest.raises(LifecycleError, match="abort"):
+        _call_sub(sub, cid, argv, by="alice")
+    assert env.rec(cid)["status"] == "reviewed"
+    assert attest.peek_fresh(attest.key_for(sub, cid)) is not None
