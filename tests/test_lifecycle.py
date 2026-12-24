@@ -2275,10 +2275,14 @@ def test_cleanup_failure_is_a_warning_not_an_error(env, monkeypatch, capsys):
 
     real = shutil.rmtree
 
+    state_tmp = lifecycle.paths.home() / "tmp"
+
     def boom(path, *a, **k):
-        if "tmp" in Path(path).parts and "reuse" in Path(path).parts:
-            raise OSError("locked")
-        return real(path, *a, **k)
+        try:
+            Path(path).relative_to(state_tmp)
+        except ValueError:  # not inside the state home's tmp folder: delete for real
+            return real(path, *a, **k)
+        raise OSError("locked")
 
     monkeypatch.setattr(lifecycle.shutil, "rmtree", boom)
     lifecycle.approve(cid, "alice")
