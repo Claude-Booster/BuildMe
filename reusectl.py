@@ -56,9 +56,9 @@ def _parser() -> argparse.ArgumentParser:
     add("review", "record an independent review", "id", "verdict")
     add("decline", "no asset needed for a cluster", "cluster", "reason")
     add("hash", "print the payload hash of a candidate", "id")
-    sp = add("approve", "human: approve a reviewed candidate", "id")
+    sp = add("approve", "human: approve a reviewed candidate and install it", "id")
     sp.add_argument("--by", default=None, help="approver name (default: OS user)")
-    add("promote", "human: install an approved candidate", "id")
+    add("promote", "human: retry the install of an approved candidate", "id")
     add("rollback", "human: remove a promoted asset", "id")
     add("reject", "human: reject a candidate", "id", "reason")
     add("verify-audit", "verify the audit hash chain")
@@ -105,15 +105,14 @@ def _dispatch(a: argparse.Namespace, argv: list[str]) -> int:
             user = getpass.getuser()
         except Exception:  # noqa: BLE001
             raise lifecycle.LifecycleError("cannot determine the OS user") from None
-        name = (a.by or "").strip() or user
-        # the OS user is recorded next to the typed name in the approval and audit record
-        lifecycle.approve(a.id, f"{name} (os_user={user})")
+        # the OS user (and via=terminal/session) is recorded next to the name by lifecycle
+        lifecycle.approve(a.id, (a.by or "").strip() or None, argv=argv, os_user=user)
     elif c == "promote":
         lifecycle.promote(a.id)
     elif c == "rollback":
-        lifecycle.rollback(a.id)
+        lifecycle.rollback(a.id, argv=argv)
     elif c == "reject":
-        lifecycle.reject(a.id, a.reason)
+        lifecycle.reject(a.id, a.reason, argv=argv)
     elif c == "verify-audit":
         from reusectl_core import audit
 

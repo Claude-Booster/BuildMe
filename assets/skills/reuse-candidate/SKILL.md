@@ -52,9 +52,33 @@ at ~/.claude-reuse/tmp/<name>.manifest.json, outside the payload:
  "tests":"<how a human verifies it works>"}
 Run: `reusectl propose <manifest> <payload_dir>`
 
-Then tell the user: candidate id, what it is, why, conflicts checked, and
-"Review in a NEW session: claude --agent reuse-reviewer --model <most capable model>. The human then runs
-reusectl approve and promote." Do not review, approve, or promote.
+Then launch the reviewer yourself: call the Agent tool with
+`subagent_type="reuse-reviewer"`, the prompt exactly `Review candidate <id>.`
+(the id printed by propose) and an explicit `model` argument. The prompt
+carries only the id: no summary, no opinion, no suggested verdict. Never
+review the candidate yourself.
+
+Model choice: the reviewer must be the most capable model available. Set
+`model` to the first family of the ranking, `fable`, `opus`, `sonnet`,
+`haiku` in that order (the user may override the order with a `model_ranking`
+list in ~/.claude-reuse/config.json). If the launch fails because that model
+is unavailable, retry with the next family down. Never go below `sonnet`, and
+never below your own model's tier; if nothing allowed is available, stop and
+tell the user. Never lower the tier silently. Tell the user which model the
+reviewer used.
+
+When the reviewer returns, tell the user: candidate id, what it is, why,
+conflicts checked, the reviewer model used, and the reviewer's verdict. If the verdict is
+approve-for-human, say plainly: "Say 'approve <id>' or 'reject <id> <reason>'
+and I will run it; a confirmation dialog will show you the details; you click
+Allow to confirm."
+
+Run `{{REUSECTL}} approve <id>`, `{{REUSECTL}} reject <id> "<reason>"` or
+`{{REUSECTL}} rollback <id>` only when the user explicitly asks for it in the
+conversation, never on your own. Each one shows a confirmation dialog and the
+user's click is the approval. In auto or bypass permission modes the guard
+refuses these commands: then tell the user to run the same command in their
+own terminal. Never run promote.
 
 ## Argument rules
 Free-text arguments (reasons, rationale) must be plain words only: no

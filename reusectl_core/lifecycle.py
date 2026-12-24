@@ -1,26 +1,30 @@
 """Candidate lifecycle: propose, review, approve, promote, rollback, reject.
 
 `state/candidates.json` is the sole authority. Each record binds three hashes
-(manifest, payload, review) that are recomputed before every state change. Human-only commands
-go through `require_human()` and ask for the candidate id; independence of the reviewer comes
-from guard-written, single-use attestations (see attest.py). Cluster data is reached only
-through `ledger_api`.
+(manifest, payload, review) that are recomputed before every state change. approve, reject and
+rollback need either an interactive terminal (`require_human()` plus the typed candidate id) or
+a fresh single-use guard attestation, which exists only after the Claude Code permission dialog
+named the action (see attest.py); every hash and state check runs either way. `approve` is
+approve-and-install. The reviewer is identified by the guard-stamped agent_id and model of the
+`reuse-reviewer` subagent. Cluster data is reached only through `ledger_api`.
 """
 
 from __future__ import annotations
 
+import getpass
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import attest, audit, ledger_api, paths, sessions
+from . import attest, audit, ledger_api, paths
 from . import inventory as inv
 from .hashing import _is_link, tree_hash
 from .io import write_json
@@ -85,6 +89,54 @@ def _confirm(cid: str, action: str) -> None:
         raise LifecycleError("aborted: id did not match")
 
 
+def _authority(sub: str, cid, argv) -> str:
+    """'terminal' (TTY: the typed id is still required) or 'session'.
+
+    'session' needs a non-TTY caller and a fresh guard attestation for exactly this
+    subcommand and candidate; the attestation itself is consumed later, under the lock,
+    after every integrity check. A live terminal never takes the shortcut.
+    """
+    try:
+        require_human()
+        return "terminal"
+    except LifecycleError:
+        a = list(sys.argv[1:] if argv is None else argv)
+        if (
+            isinstance(cid, str)
+            and _CID.match(cid)
+            and len(a) >= 2
+            and a[0] == sub
+            and a[1] == cid
+            and attest.peek_fresh(attest.key_for(sub, cid)) is not None
+        ):
+            return "session"
+        raise
+
+
+def _os_user() -> str:
+    try:
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001
+        raise LifecycleError("cannot determine the OS user") from None
+
+
+def _reviewer_agent_ok(cwd: str) -> tuple[bool, str]:
+    """Seam for installinfo.reviewer_agent_ok (imported lazily; tests monkeypatch this)."""
+    from . import installinfo
+
+    return installinfo.reviewer_agent_ok(cwd)
+
+
+def _reviewer_model_ok(reviewer_model: str, creator_model) -> tuple[bool, str, bool]:
+    """Seam for models.reviewer_ok (imported lazily; tests monkeypatch this)."""
+    from . import models
+
+    return models.reviewer_ok(reviewer_model, creator_model)
+
+
+SAME_TIER_NOTE = "same capability tier as the author; no stronger model was used"
+
+
 def _canon_hash(obj) -> str:
     blob = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
@@ -112,6 +164,85 @@ def _rm(p: Path) -> None:
 
 def _cdir(cid: str) -> Path:
     return paths.home() / "candidates" / cid
+
+
+def _warn(msg: str) -> None:
+    print(f"warning: {msg}", file=sys.stderr)
+
+
+def _force_rmtree(path: Path) -> None:
+    """rmtree that clears a read-only attribute and retries (never follows links)."""
+
+    def fix(func, p, _exc):
+        os.chmod(p, stat.S_IWRITE)
+        func(p)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=fix)
+    else:
+        shutil.rmtree(path, onerror=lambda func, p, info: fix(func, p, info))
+
+
+def _safe_remove(p, root) -> None:
+    """Delete `p` only when it is strictly inside `root` and no component below `root` is a link.
+
+    Never follows links; a tree that contains a link anywhere is left alone. Problems are
+    warnings: cleanup never changes the outcome of a decision.
+    """
+    try:
+        rroot = Path(os.path.realpath(root))
+        ap = os.path.normcase(os.path.abspath(p))
+        rel = None
+        for base in (os.path.abspath(root), str(rroot)):
+            try:
+                rel = Path(ap).relative_to(Path(os.path.normcase(base)))
+                break
+            except ValueError:
+                continue
+        if rel is None or not rel.parts:
+            if os.path.lexists(p):
+                _warn(f"not deleting {p}: it is not strictly inside {root}")
+            return
+        cur = rroot
+        for part in rel.parts:
+            cur = cur / part
+            if not os.path.lexists(cur):
+                return
+            if _is_link(cur):
+                _warn(f"not deleting {p}: {cur} is a symlink or junction")
+                return
+        if cur.is_dir():
+            for dirpath, dirnames, filenames in os.walk(cur, followlinks=False):
+                for n in dirnames + filenames:
+                    if _is_link(Path(dirpath) / n):
+                        _warn(f"not deleting {p}: it contains a symlink or junction ({n})")
+                        return
+            _force_rmtree(cur)
+        else:
+            cur.unlink()
+    except OSError as e:
+        _warn(f"could not delete {p}: {e.strerror or type(e).__name__}")
+
+
+def _cleanup(rec: dict) -> None:
+    """Remove what a closed candidate no longer needs (after install or reject).
+
+    Deletes the candidate's payload copy and staging dir, plus only the paths recorded at
+    propose (payload source, manifest) and `tmp/review-<id>.json` that resolve strictly inside
+    REUSE_HOME/tmp. Manifest, review, hashes, record and audit entries stay.
+    """
+    try:
+        cid = rec["id"]
+        _safe_remove(_cdir(cid) / "payload", _cdir(cid))
+        _safe_remove(paths.home() / "staging" / cid, paths.home() / "staging")
+        tmp = paths.home() / "tmp"
+        recorded = rec.get("cleanup")
+        for q in recorded if isinstance(recorded, list) else []:
+            if isinstance(q, str) and q:
+                _safe_remove(q, tmp)
+        _safe_remove(tmp / f"review-{cid}.json", tmp)
+    except Exception as e:  # noqa: BLE001 - never undo a decision
+        _warn(f"cleanup failed: {type(e).__name__}")
 
 
 # ----------------------------------------------------------------------------- state file
@@ -172,11 +303,11 @@ def _commit(cid: str, cmd: str, new: str, **fields) -> dict:
 
 # ----------------------------------------------------------------------------- attestation keys
 def attest_key(argv: list[str]) -> str:
-    """Attestation key for a propose/review argv (subcommand first, interpreter stripped)."""
+    """Attestation key for a guarded argv (subcommand first, interpreter stripped)."""
     if argv and argv[0] == "propose" and len(argv) >= 2:
         return attest.key_for("propose", argv[1])  # manifest path as typed
-    if argv and argv[0] == "review" and len(argv) >= 2:
-        return attest.key_for("review", argv[1])
+    if argv and argv[0] in ("review", "approve", "reject", "rollback") and len(argv) >= 2:
+        return attest.key_for(argv[0], argv[1])
     raise LifecycleError("command has no attestation key (expected propose/review arguments)")
 
 
@@ -327,6 +458,8 @@ def _copy_files(files: list[tuple[str, Path]], dst: Path) -> None:
 
 
 def _list_files(root: Path) -> list[str]:
+    if not os.path.lexists(root):
+        return ["(payload removed: the candidate is closed)"]
     out = []
     for dirpath, _dirs, names in os.walk(root, followlinks=False):
         for n in names:
@@ -403,8 +536,11 @@ def _review_doc(rec: dict) -> dict | None:
 def _who(label: str, s: dict | None) -> list[str]:
     s = s or {}
     return [
-        f"{label}: session_id={s.get('session_id')} agent_type={s.get('agent_type')}",
-        f"  model={s.get('model')} nested={bool(s.get('nested'))} at {_fmt_ts(s.get('ts'))}",
+        f"{label}: session_id={s.get('session_id')} agent_type={s.get('agent_type')} "
+        f"agent_id={s.get('agent_id')}",
+        f"  model={s.get('model')} at {_fmt_ts(s.get('ts'))}",
+        *([f"  NOTE: {SAME_TIER_NOTE}"] if s.get("same_tier") else []),
+        *(["  NOTE: creator tier unknown"] if label == "Creator" and not s.get("model") else []),
     ]
 
 
@@ -439,6 +575,8 @@ def inventory(ws) -> list[dict]:
 
 def hash_of(cid: str) -> str:
     _get(cid)
+    if not os.path.lexists(_cdir(cid) / "payload"):
+        raise LifecycleError("payload no longer exists (removed after install or reject)")
     try:
         return tree_hash(_cdir(cid) / "payload")
     except (ValueError, OSError) as e:
@@ -473,13 +611,30 @@ def status(cid: str | None = None) -> list[dict]:
     for i in ids:
         r = data[i]
         row = {k: r.get(k) for k in _STATUS_KEYS}
-        row["creator_session"] = (r.get("creator") or {}).get("session_id")
-        row["reviewer_session"] = (r.get("reviewer") or {}).get("session_id")
+        cr, rv = r.get("creator") or {}, r.get("reviewer") or {}
+        row["creator_session"] = cr.get("session_id")
+        row["creator_agent_id"] = cr.get("agent_id")
+        row["creator_model"] = cr.get("model")
+        row["reviewer_session"] = rv.get("session_id")
+        row["reviewer_agent_id"] = rv.get("agent_id")
+        row["reviewer_model"] = rv.get("model")
+        row["note"] = SAME_TIER_NOTE if rv.get("same_tier") else None
+        if row["note"] is None and not cr.get("model"):
+            row["note"] = "creator tier unknown"
         rows.append(row)
     return rows
 
 
 # ----------------------------------------------------------------------------- propose
+def _cleanup_paths(payload: Path, argv: list[str]) -> list[str]:
+    """Source paths to delete after the candidate closes (canonical, recorded once)."""
+    out = [os.path.realpath(payload)]
+    if len(argv) >= 2:
+        m = os.path.abspath(argv[1])
+        out.append(os.path.join(os.path.realpath(os.path.dirname(m)), os.path.basename(m)))
+    return out
+
+
 def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
     m = _clean_manifest(manifest)
     payload = Path(payload)
@@ -511,13 +666,13 @@ def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
         sid = att.get("session_id")
         if not isinstance(sid, str) or not sid:
             raise LifecycleError("attestation has no session_id")
-        srec = sessions.get(sid) or {}
+        if att.get("agent_type") == REVIEWER_AGENT:
+            raise LifecycleError(f"the {REVIEWER_AGENT} agent cannot propose candidates")
         creator = {
             "session_id": sid,
             "agent_type": att.get("agent_type"),
             "agent_id": att.get("agent_id"),
-            "model": srec.get("model"),
-            "nested": bool(srec.get("nested")),
+            "model": att.get("model"),
             "ts": att.get("ts"),
         }
         cid = time.strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:6]
@@ -538,6 +693,7 @@ def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
                 "payload_hash": tree_hash(cdir / "payload"),
                 "review_hash": None,
                 "creator": creator,
+                "cleanup": _cleanup_paths(payload, argv),
                 "created": time.time(),
             }
             data[cid] = rec
@@ -613,18 +769,28 @@ def review(
         sid = att.get("session_id")
         if not isinstance(sid, str) or not sid:
             raise LifecycleError("attestation has no session_id")
-        if sid == (rec.get("creator") or {}).get("session_id"):
-            raise LifecycleError("reviewer is not independent: same session as the creator")
         if att.get("agent_type") != REVIEWER_AGENT:
             raise LifecycleError(f"reviewer agent_type must be '{REVIEWER_AGENT}'")
-        if att.get("agent_id"):
-            raise LifecycleError("review from a subagent (agent_id present) is refused")
-        srec = sessions.get(sid)
-        if not srec:
-            raise LifecycleError("no recorded session for the reviewer; restart the reviewer")
-        model = srec.get("model")
+        agent_id = att.get("agent_id")
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise LifecycleError(
+                "attestation has no agent_id: the review must be made by the reviewer subagent"
+            )
+        model = att.get("model")
         if not isinstance(model, str) or not model.strip():
-            raise LifecycleError("reviewer model is not recorded; restart the reviewer")
+            raise LifecycleError(
+                "attestation has no model; reviews need Claude Code 2.1.345 or later"
+            )
+        ok, reason, same_tier = _reviewer_model_ok(model, (rec.get("creator") or {}).get("model"))
+        if not ok:
+            raise LifecycleError(reason)
+        if agent_id == (rec.get("creator") or {}).get("agent_id"):
+            raise LifecycleError("reviewer is not independent: same agent as the creator")
+        cwds = [att.get("cwd"), os.getcwd(), rec.get("workspace")]
+        for cwd in dict.fromkeys(c for c in cwds if isinstance(c, str) and c):
+            ok, why = _reviewer_agent_ok(cwd)
+            if not ok:
+                raise LifecycleError(f"reviewer definition not trusted: {why}")
         doc = {
             "verdict": v,
             "verdict_sha": vsha,
@@ -635,9 +801,10 @@ def review(
             "non_blocking": non_blocking,
             "reviewer": {
                 "session_id": sid,
+                "agent_id": agent_id,
                 "agent_type": att.get("agent_type"),
                 "model": model,
-                "nested": bool(srec.get("nested")),
+                "same_tier": bool(same_tier),
                 "ts": time.time(),
             },
         }
@@ -648,33 +815,77 @@ def review(
             _reset_cluster(rec["cluster"], cid)
         elif new == "needs-revision":
             ledger_api.set_cluster_state(rec["cluster"], "signaled")
-        audit.append("reviewed", id=cid, verdict=v, session=sid, model=model, verdict_sha=vsha)
+        audit.append(
+            "reviewed",
+            id=cid,
+            verdict=v,
+            session=sid,
+            agent_id=agent_id,
+            model=model,
+            same_tier=bool(same_tier),
+            verdict_sha=vsha,
+        )
+        if new == "rejected":
+            _cleanup(_get(cid))
 
 
 # ----------------------------------------------------------------------------- human commands
-def approve(cid: str, approver: str) -> None:
-    require_human()
-    if not isinstance(approver, str) or not approver.strip():
-        raise LifecycleError("approver name is required")
+def _target_free(rec: dict) -> Path:
+    target = Path(rec["target"])
+    if os.path.lexists(target):
+        raise LifecycleError(f"target exists (no supersession): {target}")
+    _check_collision(rec["name"], rec["workspace"])
+    return target
+
+
+def approve(
+    cid: str, approver: str | None = None, *, argv=None, os_user: str | None = None
+) -> None:
+    """Approve and install in one step (terminal with typed id, or a fresh dialog attestation)."""
+    via = _authority("approve", cid, argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if via == "session":
+        user = os_user or _os_user()
+        name = approver.strip() if isinstance(approver, str) and approver.strip() else user
+        by = f"{name} (os_user={user}, via=session)"
+    else:
+        name = approver if approver is not None else os_user
+        if not isinstance(name, str) or not name.strip():
+            raise LifecycleError("approver name is required")
+        by = f"{name.strip()} (os_user={os_user})" if os_user else name.strip()
     rec = _get(cid)
     _require_state(rec, "approve")
     _integrity(rec, review=True)
+    target = _target_free(
+        rec
+    )  # before the confirmation, so the user never confirms a doomed install
     _show(rec)
-    _confirm(cid, f"approve promotion of '{rec['name']}'")
+    if via == "terminal":
+        _confirm(cid, f"approve and install to {target}")
     with state_lock():
         rec = _get(cid)
         _require_state(rec, "approve")
         _integrity(rec, review=True)
+        target = _target_free(rec)
+        if via == "session":
+            _consume(argv, "approve")
         approval = {
-            "by": approver.strip(),
+            "by": by,
             "ts": time.time(),
             "payload_hash": rec["payload_hash"],
             "manifest_hash": rec["manifest_hash"],
             "review_hash": rec["review_hash"],
         }
         _commit(cid, "approve", "approved", approval=approval)
-        audit.append("approved", id=cid, by=approval["by"], payload_hash=rec["payload_hash"])
-    print(f"approved {cid}. Next: promote {cid}")
+        audit.append("approved", id=cid, by=by, payload_hash=rec["payload_hash"], via=via)
+        try:
+            _do_install(cid, adopt=False)
+        except (LifecycleError, OSError) as e:
+            raise LifecycleError(
+                f"approved {cid}, but the install failed: {e}. The approval is kept; "
+                f"fix the cause, then run: reusectl promote {cid}"
+            ) from None
+    print(f"approved and installed {cid} -> {target}. Restart Claude Code to load it.")
 
 
 def _install(staging: Path, target: Path, cid: str, is_file: bool) -> None:
@@ -721,25 +932,31 @@ def _exclusive_copy(src: Path, dst: Path) -> None:
         raise
 
 
-def promote(cid: str) -> None:
-    require_human()
+def _adoptable(rec: dict, target: Path) -> bool:
+    """A target left by an install that crashed before being recorded (same tree)."""
+    try:
+        return tree_hash(target) == rec["payload_hash"]
+    except (ValueError, OSError):
+        return False
+
+
+def _do_install(cid: str, *, adopt: bool) -> tuple[Path, str]:
+    """Install the approved payload (caller holds the lock); record, mark done, audit, clean up."""
     rec = _get(cid)
     _require_state(rec, "promote")
-    _integrity(rec, review=True, approval=True)
+    m = _integrity(rec, review=True, approval=True)
     target = Path(rec["target"])
+    installed = None
+    adopted = False
     if os.path.lexists(target):
-        raise LifecycleError(f"target exists (no supersession): {target}")
-    _check_collision(rec["name"], rec["workspace"])
-    _show(rec)
-    _confirm(cid, f"promote '{rec['name']}' to {target}")
-    with state_lock():
-        rec = _get(cid)
-        _require_state(rec, "promote")
-        m = _integrity(rec, review=True, approval=True)
-        target = Path(rec["target"])
-        if os.path.lexists(target):
+        if adopt and _adoptable(rec, target):
+            installed = rec["payload_hash"]
+            adopted = True
+        else:
             raise LifecycleError(f"target exists (no supersession): {target}")
+    else:
         _check_collision(rec["name"], rec["workspace"])
+    if installed is None:
         staging = paths.home() / "staging" / cid
         try:
             _rm(staging)
@@ -762,9 +979,29 @@ def promote(cid: str) -> None:
             raise LifecycleError(f"install failed: {e}") from None
         finally:
             _rm(staging)
-        _commit(cid, "promote", "promoted", promoted_hash=installed, promoted_at=time.time())
-        ledger_api.set_cluster_state(rec["cluster"], "done")
-        audit.append("promoted", id=cid, target=str(target), hash=installed)
+    _commit(cid, "promote", "promoted", promoted_hash=installed, promoted_at=time.time())
+    ledger_api.set_cluster_state(rec["cluster"], "done")
+    audit.append("promoted", id=cid, target=str(target), hash=installed, adopted=adopted)
+    _cleanup(_get(cid))
+    return target, installed
+
+
+def promote(cid: str) -> None:
+    """Retry the install of an approved candidate (approve normally does it in one step)."""
+    require_human()
+    rec = _get(cid)
+    _require_state(rec, "promote")
+    _integrity(rec, review=True, approval=True)
+    target = Path(rec["target"])
+    if os.path.lexists(target):
+        if not _adoptable(rec, target):
+            raise LifecycleError(f"target exists (no supersession): {target}")
+    else:
+        _check_collision(rec["name"], rec["workspace"])
+    _show(rec)
+    _confirm(cid, f"promote '{rec['name']}' to {target}")
+    with state_lock():
+        _do_install(cid, adopt=True)
     print(f"promoted {cid} -> {target}. Restart Claude Code to load it.")
 
 
@@ -792,8 +1029,9 @@ def _target_state(rec: dict) -> str:
     return "intact"
 
 
-def rollback(cid: str) -> None:
-    require_human()
+def rollback(cid: str, *, argv=None) -> None:
+    via = _authority("rollback", cid, argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
     rec = _get(cid)
     _require_state(rec, "rollback")
     _integrity(rec, payload=False)
@@ -801,13 +1039,16 @@ def rollback(cid: str) -> None:
     _show(rec)
     if state == "gone":
         print("Note: the target no longer exists; nothing will be removed.")
-    _confirm(cid, f"roll back '{rec['name']}' (removes {rec['target']})")
+    if via == "terminal":
+        _confirm(cid, f"roll back '{rec['name']}' (removes {rec['target']})")
     with state_lock():
         rec = _get(cid)
         _require_state(rec, "rollback")
         _integrity(rec, payload=False)
         state = _target_state(rec)
         target = Path(rec["target"])
+        if via == "session":
+            _consume(argv, "rollback")
         if state == "intact":
             try:
                 if target.is_dir():
@@ -818,24 +1059,29 @@ def rollback(cid: str) -> None:
                 raise LifecycleError(f"could not remove target: {e}") from None
         _commit(cid, "rollback", "rolled-back")
         _reset_cluster(rec["cluster"], cid)
-        audit.append("rolled-back", id=cid, target=str(target), removed=state == "intact")
+        audit.append("rolled-back", id=cid, target=str(target), removed=state == "intact", via=via)
     print(f"rolled back {cid}.")
 
 
-def reject(cid: str, reason: str) -> None:
-    require_human()
+def reject(cid: str, reason: str, *, argv=None) -> None:
+    via = _authority("reject", cid, argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
     if not isinstance(reason, str) or not reason.strip():
         raise LifecycleError("a reason is required")
     rec = _get(cid)
     _require_state(rec, "reject")
     _show(rec)
-    _confirm(cid, f"reject '{rec['name']}'")
+    if via == "terminal":
+        _confirm(cid, f"reject '{rec['name']}'")
     with state_lock():
         rec = _get(cid)
         _require_state(rec, "reject")
+        if via == "session":
+            _consume(argv, "reject")
         _commit(cid, "reject", "rejected", reject_reason=reason.strip())
         _reset_cluster(rec["cluster"], cid)  # skipped while another candidate is open
-        audit.append("rejected", id=cid, reason=reason.strip())
+        audit.append("rejected", id=cid, reason=reason.strip(), via=via)
+        _cleanup(_get(cid))
     print(f"rejected {cid}.")
 
 

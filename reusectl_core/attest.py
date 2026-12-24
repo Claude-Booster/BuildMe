@@ -1,4 +1,5 @@
-"""Guard-written, reusectl-consumed attestations (60 s TTL, single use)."""
+"""Guard-written, reusectl-consumed attestations (single use; 60 s TTL, 15 min for
+approve/reject/rollback)."""
 
 from __future__ import annotations
 
@@ -13,6 +14,9 @@ from . import paths
 from .io import write_json
 
 TTL = 60
+# a person may take minutes to read the permission dialog these attestations back
+LONG_TTL = 15 * 60
+LONG_SUBS = ("approve", "reject", "rollback")
 REPLACE_RETRIES = 20
 
 
@@ -48,9 +52,14 @@ def write(key: str, rec: dict) -> None:
     write_json(_name(key), rec)
 
 
-def _fresh(rec: dict) -> bool:
+def ttl_for(key: str) -> int:
+    """TTL by subcommand (the key prefix): 15 min for dialog-backed subs, else 60 s."""
+    return LONG_TTL if key.split("-", 1)[0] in LONG_SUBS else TTL
+
+
+def _fresh(rec: dict, ttl: int = TTL) -> bool:
     ts = rec.get("ts")
-    return isinstance(ts, (int, float)) and 0 <= time.time() - ts <= TTL
+    return isinstance(ts, (int, float)) and 0 <= time.time() - ts <= ttl
 
 
 def peek_fresh(key: str) -> dict | None:
@@ -59,7 +68,7 @@ def peek_fresh(key: str) -> dict | None:
             rec = json.load(f)
     except (OSError, ValueError):
         return None
-    return rec if isinstance(rec, dict) and _fresh(rec) else None
+    return rec if isinstance(rec, dict) and _fresh(rec, ttl_for(key)) else None
 
 
 def consume(key: str, argv: list[str]) -> dict:
@@ -84,7 +93,7 @@ def consume(key: str, argv: list[str]) -> dict:
             rec = json.load(f)
     except (OSError, ValueError) as e:
         raise AttestError("attestation unreadable") from e
-    if not isinstance(rec, dict) or not _fresh(rec):
+    if not isinstance(rec, dict) or not _fresh(rec, ttl_for(key)):
         raise AttestError("attestation expired")
     if rec.get("command_sha") != command_sha(argv):
         raise AttestError("attestation command mismatch")

@@ -17,7 +17,9 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -28,8 +30,10 @@ END = "<!-- END buildme reuse-governance -->"
 MANAGED = "<!-- buildme:managed -->"
 SKILL = "reuse-candidate"
 AGENT = "reuse-reviewer"
-DENY = f"Agent({AGENT})"
-GUARD_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell"
+DENY = f"Agent({AGENT})"  # written by v1 only; v1.1 removes it again on upgrade
+GUARD_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task"
+ALLOW_SUBS = ("propose", "review", "hash", "status", "inventory", "decline")
+MIN_CLAUDE = (2, 1, 345)  # hook input carries the subagent model from this version
 # (event, subcommand, matcher or None); `timeout` is seconds per the hooks docs, set
 # explicitly so a slow guard is cancelled quickly instead of waiting on the 600 s default.
 HOOKS = [
@@ -257,12 +261,37 @@ def _validate_shapes(obj: dict) -> None:
     if perms is not None:
         if not isinstance(perms, dict):
             raise Refusal("settings.json 'permissions' is not an object; refusing")
-        if "deny" in perms and not isinstance(perms["deny"], list):
-            raise Refusal("settings.json permissions.deny is not a list; refusing")
+        for key in ("deny", "allow"):
+            if key in perms and not isinstance(perms[key], list):
+                raise Refusal(f"settings.json permissions.{key} is not a list; refusing")
 
 
-def _merge_settings(obj: dict, ctx: Ctx) -> tuple[dict, bool]:
-    """Return (new settings, deny_added). Existing dedicated groups of ours update in place."""
+def _path_rule(p: Path) -> str:
+    """Absolute path in permission-rule form: `//` anchor, POSIX separators (`C:\\x` -> `//c/x`)."""
+    s = p.as_posix()
+    if len(s) > 1 and s[1] == ":":
+        return "//" + s[0].lower() + s[2:]
+    return "/" + s if s.startswith("/") else "//" + s
+
+
+def _allow_rules(ctx: Ctx, cmd: str) -> list[str]:
+    """Rules for BuildMe's own safe commands; `cmd` is the string the guard allowlist matches."""
+    rules = []
+    for sub in ALLOW_SUBS:
+        rules.append(f"Bash({cmd} {sub} *)")
+        rules.append(f"PowerShell(& {cmd} {sub} *)")
+    state = _path_rule(ctx.state)
+    rules += [f"Read({state}/candidates/**)", f"Read({state}/tmp/**)", f"Write({state}/tmp/**)"]
+    return rules
+
+
+def _merge_settings(obj: dict, ctx: Ctx, manifest: dict, cmd: str) -> tuple[dict, list[str], bool]:
+    """Return (new settings, allow rules that are ours, whether our v1 deny was dropped).
+
+    Existing dedicated groups of ours update in place. Rules of ours recorded in the manifest
+    but no longer wanted (the launcher moved) are removed; a rule the user already had is
+    never recorded as ours.
+    """
     _validate_shapes(obj)
     new = json.loads(json.dumps(obj))
     hooks = new.setdefault("hooks", {})
@@ -297,11 +326,27 @@ def _merge_settings(obj: dict, ctx: Ctx) -> tuple[dict, bool]:
             out.append(g)
         out.insert(len(out) if pos is None else pos, group)
         hooks[event] = out
-    deny = new.setdefault("permissions", {}).setdefault("deny", [])
-    deny_added = DENY not in deny
-    if deny_added:
-        deny.append(DENY)
-    return new, deny_added
+    perms = new.setdefault("permissions", {})
+    # v1 wrote an Agent(reuse-reviewer) deny; drop it only if the manifest says we wrote it
+    deny_dropped = False
+    deny = perms.get("deny")
+    if manifest.get("deny_added") and isinstance(deny, list) and DENY in deny:
+        deny[:] = [d for d in deny if d != DENY]
+        deny_dropped = True
+        if not deny:
+            del perms["deny"]
+    prev = set(manifest.get("allow_rules") or [])
+    want = _allow_rules(ctx, cmd)
+    allow = perms.setdefault("allow", [])
+    allow[:] = [r for r in allow if r not in prev or r in want]
+    ours = []
+    for r in want:
+        if r not in allow:
+            allow.append(r)
+            ours.append(r)
+        elif r in prev:
+            ours.append(r)
+    return new, ours, deny_dropped
 
 
 # ---------------------------------------------------------------- CLAUDE.md
@@ -402,6 +447,36 @@ def _remove_tree(path: Path, attempts: int = 5) -> None:
 
 
 # ---------------------------------------------------------------- install
+def _claude_version() -> str | None:
+    """Output of `claude --version`, or None when the CLI is absent or fails."""
+    exe = shutil.which("claude")
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run(
+            [exe, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _warn_old_claude() -> None:
+    out = _claude_version()
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", out or "")
+    if m and tuple(int(x) for x in m.groups()) < MIN_CLAUDE:
+        want = ".".join(map(str, MIN_CLAUDE))
+        print(
+            f"warning: Claude Code {m.group(0)} found; BuildMe's in-session review needs {want} "
+            "or later (older versions do not report the subagent model, so reviews are refused)",
+            file=sys.stderr,
+        )
+
+
 def install(ctx: Ctx, dry: bool) -> list[str]:
     for need in (ctx.src / "reusectl.py", ctx.src / "reusectl_core"):
         if not need.exists():
@@ -409,7 +484,7 @@ def install(ctx: Ctx, dry: bool) -> list[str]:
     manifest = _load_manifest(ctx)
     cmd = _quoted_cmd(ctx)
     settings_obj, settings_raw = _parse_settings(ctx)
-    new_settings, deny_added = _merge_settings(settings_obj, ctx)
+    new_settings, allow_ours, deny_dropped = _merge_settings(settings_obj, ctx, manifest, cmd)
     new_settings_b = _dump(new_settings)
     md_text, md_prefix, md_existed = _plan_claude_md(ctx, cmd, manifest)
     assets = _plan_assets(ctx, cmd)
@@ -442,7 +517,7 @@ def install(ctx: Ctx, dry: bool) -> list[str]:
         manifest = {
             "settings_existed": settings_raw is not None,
             "settings_orig_sha": orig_sha,
-            "deny_added": deny_added and not ours_present,
+            "deny_added": False,
             "claude_md_existed": md_existed,
             "claude_md_prefix": "" if ours_present else md_prefix,
             "restorable": not ours_present,
@@ -459,6 +534,10 @@ def install(ctx: Ctx, dry: bool) -> list[str]:
             (ctx.meta / "settings.orig").unlink(missing_ok=True)
     # persist intent BEFORE changing anything so a crash leaves a usable manifest
     manifest.pop("settings_written_sha", None)
+    if deny_dropped:
+        manifest["deny_added"] = False
+    manifest["allow_rules"] = allow_ours
+    manifest["reviewer_agent_sha256"] = _sha(assets[ctx.agent_file])
     _write(ctx.meta / "manifest.json", _dump(manifest))
     if _read(ctx.launcher) != launcher_src:
         _write(ctx.launcher, launcher_src)
@@ -479,10 +558,30 @@ def install(ctx: Ctx, dry: bool) -> list[str]:
         _write(ctx.settings, new_settings_b)
     manifest["settings_written_sha"] = _sha(new_settings_b)
     _write(ctx.meta / "manifest.json", _dump(manifest))
+    _warn_old_claude()
     return actions
 
 
 # ---------------------------------------------------------------- uninstall
+def _drop(perms: dict, key: str, rules: set[str]) -> None:
+    lst = perms.get(key)
+    if isinstance(lst, list) and any(r in rules for r in lst):
+        lst[:] = [r for r in lst if r not in rules]
+        if not lst:
+            del perms[key]
+
+
+def _our_allow(ctx: Ctx, manifest: dict) -> set[str]:
+    """Allow rules we wrote: the recorded ones, or (no manifest) what we would write now."""
+    rules = set(manifest.get("allow_rules") or [])
+    if not manifest:
+        try:
+            rules |= set(_allow_rules(ctx, _quoted_cmd(ctx)))
+        except Refusal:
+            pass
+    return rules
+
+
 def uninstall(ctx: Ctx, dry: bool) -> list[str]:
     manifest = _load_manifest(ctx)
     cmd_actions: list[str] = []
@@ -512,14 +611,12 @@ def uninstall(ctx: Ctx, dry: bool) -> list[str]:
             _validate_shapes(obj)
             _strip_ours(obj, ctx)
             perms = obj.get("permissions")
-            if isinstance(perms, dict) and manifest.get("deny_added", False):
-                deny = perms.get("deny")
-                if isinstance(deny, list) and DENY in deny:
-                    deny[:] = [d for d in deny if d != DENY]
-                    if not deny:
-                        del perms["deny"]
-                    if not perms:
-                        del obj["permissions"]
+            if isinstance(perms, dict):
+                if manifest.get("deny_added", False):
+                    _drop(perms, "deny", {DENY})
+                _drop(perms, "allow", _our_allow(ctx, manifest))
+                if not perms:
+                    del obj["permissions"]
             new_settings_b = _dump(obj)
         if new_settings_b != raw or delete_settings:
             cmd_actions.append(f"restore {ctx.settings}")

@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import attest, paths, sessions
+from . import attest, models, paths
 
 FILE_TOOLS = {
     "Write": "file_path",
@@ -26,6 +26,10 @@ FILE_TOOLS = {
     "NotebookEdit": "notebook_path",
 }
 SHELL_TOOLS = ("Bash", "PowerShell")
+AGENT_TOOLS = ("Agent", "Task")
+REVIEWER = "reuse-reviewer"
+_CAND_ID = r"[0-9]{8}-[0-9a-f]{6}"
+_REVIEW_PROMPT_RE = re.compile(rf"Review candidate {_CAND_ID}\.")
 SUBS = "status|inventory|propose|review|decline|hash"
 ASK_SUBDIRS = ("skills", "agents", "rules", "commands")
 ASK_NAMES = {"claude.md", "claude.local.md", "settings.json", "settings.local.json"}
@@ -200,15 +204,14 @@ def _ask_roots(cwd: str) -> list[Path]:
     return roots
 
 
+def _cstr(ctx: dict, key: str) -> str:
+    v = ctx.get(key)
+    return v if isinstance(v, str) else ""
+
+
 def _is_reviewer(ctx: dict) -> bool:
-    sid = ctx.get("session_id")
-    if not isinstance(sid, str) or not sid:
-        return False
-    try:
-        rec = sessions.get(sid)
-    except Exception:  # noqa: BLE001
-        return False
-    return bool(rec) and rec.get("agent_type") == "reuse-reviewer"
+    """Call made by the reuse-reviewer subagent (guard-visible agent_type and agent_id)."""
+    return _cstr(ctx, "agent_type") == REVIEWER and bool(_cstr(ctx, "agent_id"))
 
 
 def _file_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
@@ -406,7 +409,9 @@ def _allow_re(tool: str) -> re.Pattern[str] | None:
     except ValueError:
         return None
     prefix = r"(?:& )?" if tool == "PowerShell" else ""
-    return re.compile(prefix + re.escape(cmd) + rf" (?P<sub>{SUBS})(?P<args>(?: {_ARG})?)")
+    return re.compile(
+        prefix + re.escape(cmd) + rf" (?P<sub>{SUBS}|approve|reject|rollback)(?P<args>(?: {_ARG})?)"
+    )
 
 
 def _shell_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
@@ -432,8 +437,78 @@ def _shell_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
     return None, ""
 
 
+def _holder(rec: dict) -> tuple:
+    return (rec.get("session_id"), rec.get("agent_id"))
+
+
+# command -> candidate statuses it may start from (mirrors lifecycle.ALLOWED)
+_ASK_STATES = {
+    "approve": {"reviewed"},
+    "reject": {"inactive", "needs-revision", "reviewed", "approved"},
+    "rollback": {"promoted"},
+}
+
+
+def _read_json(path: Path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _file_count(payload: Path) -> str:
+    try:
+        n = sum(len(fs) for _, _, fs in os.walk(payload))
+    except OSError:
+        return "unknown"
+    return str(n) if payload.is_dir() else "unknown (payload removed)"
+
+
+def _who(rec) -> str:
+    rec = rec if isinstance(rec, dict) else {}
+    return (
+        f"session={rec.get('session_id') or '?'} agent_id={rec.get('agent_id') or '-'} "
+        f"model={rec.get('model') or '?'}"
+    )
+
+
+def _dialog_reason(sub: str, cid: str, argv: list[str]) -> str | None:
+    """Rich text for the permission dialog, read from the candidate record; None means the
+    id is unknown, the record is unreadable or its state does not allow `sub` (guard denies)."""
+    data = _read_json(paths.home() / "state" / "candidates.json")
+    rec = data.get(cid) if isinstance(data, dict) else None
+    if not isinstance(rec, dict):
+        return None
+    name, target = rec.get("name"), rec.get("target")
+    if not all(isinstance(x, str) and x for x in (name, target)):
+        return None
+    if rec.get("status") not in _ASK_STATES[sub]:
+        return None
+    if sub == "rollback":
+        return f"rollback asset '{name}' (removes {target}); candidate {cid}"
+    review = _read_json(paths.home() / "candidates" / cid / "review.json")
+    review = review if isinstance(review, dict) else {}
+    reviewer = rec.get("reviewer") or review.get("reviewer")
+    ph = str(rec.get("payload_hash") or "")[:12] or "?"
+    parts = [
+        f"{sub} candidate {cid}: asset '{name}' (type {rec.get('type')})",
+        f"target {target}",
+        f"files {_file_count(paths.home() / 'candidates' / cid / 'payload')}",
+        f"payload {ph}",
+        f"reviewer verdict {review.get('verdict') or '?'}",
+        f"reviewer {_who(reviewer)}",
+        f"creator {_who(rec.get('creator'))}",
+    ]
+    if sub == "approve":
+        parts.insert(1, "approve AND INSTALL")
+    else:
+        parts.append(f"reason: {argv[2]}")
+    return "; ".join(parts)
+
+
 def _allowed_reusectl(sub: str, cmd: str, start: int, ctx: dict) -> tuple[str | None, str]:
-    if sub not in ("propose", "review"):
+    if sub not in ("propose", "review", *_ASK_STATES):
         return None, ""
     try:
         argv = shlex.split(cmd[start:], posix=True)  # same argv reusectl sees
@@ -441,6 +516,27 @@ def _allowed_reusectl(sub: str, cmd: str, start: int, ctx: dict) -> tuple[str | 
         return "deny", "unparsable reusectl command"
     if not argv or argv[0] != sub:
         return "deny", "unparsable reusectl command"
+    reviewer = _cstr(ctx, "agent_type") == REVIEWER
+    ask_reason = ""
+    if sub == "propose" and reviewer:
+        return "deny", "the reuse-reviewer must not propose candidates"
+    if sub == "review" and not (_is_reviewer(ctx) and _cstr(ctx, "model")):
+        return "deny", "review may only be run by the reuse-reviewer subagent (agent id and model)"
+    if sub in _ASK_STATES:
+        cid = argv[1] if len(argv) > 1 else ""
+        shape_ok = {
+            "rollback": len(argv) == 2,
+            "approve": len(argv) == 2 or (len(argv) == 4 and argv[2] == "--by" and bool(argv[3])),
+            "reject": len(argv) == 3 and bool(argv[2].strip()),
+        }[sub]
+        if not shape_ok:
+            return "deny", f"{sub}: unexpected arguments"
+        if reviewer or _cstr(ctx, "permission_mode") != "default":
+            shown = " ".join(shlex.quote(a) for a in argv)
+            return "deny", f"run `reusectl {shown}` in your own terminal"
+        ask_reason = _dialog_reason(sub, cid, argv)
+        if ask_reason is None:
+            return "deny", f"unknown candidate or state does not allow {sub}; refused"
     key = attest.key_for(sub, argv[1] if len(argv) > 1 else "")
     verdict_sha = None
     if sub == "review":
@@ -452,28 +548,53 @@ def _allowed_reusectl(sub: str, cmd: str, start: int, ctx: dict) -> tuple[str | 
                 verdict_sha = hashlib.sha256(f.read()).hexdigest()
         except (OSError, ValueError, _DevicePath):
             return "deny", "verdict file unreadable"
-    sid = ctx.get("session_id") if isinstance(ctx.get("session_id"), str) else ""
-    existing = attest.peek_fresh(key)
-    if existing is not None and existing.get("session_id") != sid:
-        return "deny", f"another session holds a fresh {sub} attestation for this target"
     rec = {
-        "session_id": sid,
-        "agent_type": ctx.get("agent_type") if isinstance(ctx.get("agent_type"), str) else "",
-        "agent_id": ctx.get("agent_id") if isinstance(ctx.get("agent_id"), str) else "",
+        "session_id": _cstr(ctx, "session_id"),
+        "agent_type": _cstr(ctx, "agent_type"),
+        "agent_id": _cstr(ctx, "agent_id"),
+        "model": _cstr(ctx, "model"),
         "command_sha": attest.command_sha(argv),
     }
+    existing = attest.peek_fresh(key)
+    if existing is not None and _holder(existing) != _holder(rec):
+        return "deny", f"another session holds a fresh {sub} attestation for this target"
     if verdict_sha is not None:
         rec["verdict_sha"] = verdict_sha
+        rec["cwd"] = _cstr(ctx, "cwd")
     try:
         attest.write(key, rec)
     except OSError:
         return "deny", "could not record attestation"
+    if ask_reason:
+        return "ask", ask_reason
+    return None, ""
+
+
+def _agent_decision(ti, ctx: dict) -> tuple[str | None, str]:
+    """Gate the launch of the reuse-reviewer subagent; any other subagent is not our concern."""
+    if not isinstance(ti, dict):
+        return "deny", "malformed tool_input"
+    st = ti.get("subagent_type")
+    if not isinstance(st, str) or st.strip().casefold() != REVIEWER:
+        return None, ""
+    prompt = ti.get("prompt")
+    if st != REVIEWER or not isinstance(prompt, str) or not _REVIEW_PROMPT_RE.fullmatch(prompt):
+        return "deny", f"the {REVIEWER} prompt must be exactly 'Review candidate <id>.'"
+    if "model" in ti:
+        m = ti["model"]
+        if not isinstance(m, str):
+            return "deny", f"the {REVIEWER} model argument must be a model name"
+        ok, why, _ = models.reviewer_ok(m, _cstr(ctx, "model") or None)
+        if not ok:
+            return "deny", f"the {REVIEWER} model argument refused: {why}"
     return None, ""
 
 
 def decide(tool: str, tool_input, ctx: dict) -> tuple[str | None, str]:
     """Return ("deny"|"ask"|None, reason). None means no decision (native flow)."""
     ctx = ctx if isinstance(ctx, dict) else {}
+    if tool in AGENT_TOOLS:
+        return _agent_decision(tool_input, ctx)
     if tool not in FILE_TOOLS and tool not in SHELL_TOOLS:
         return None, ""
     if not isinstance(tool_input, dict):
@@ -512,7 +633,10 @@ def main() -> None:
         if not isinstance(data, dict):
             raise ValueError("payload is not an object")
         tool = data.get("tool_name")
-        ctx = {k: data.get(k) for k in ("session_id", "agent_type", "agent_id", "cwd")}
+        ctx = {
+            k: data.get(k)
+            for k in ("session_id", "agent_type", "agent_id", "cwd", "model", "permission_mode")
+        }
         name = tool if isinstance(tool, str) else ""
         decision, reason = decide(name, data.get("tool_input"), ctx)
     except Exception as exc:  # noqa: BLE001 - fail closed when governance is involved

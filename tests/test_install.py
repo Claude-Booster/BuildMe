@@ -28,6 +28,7 @@ def env(tmp_path, monkeypatch):
     (src / "reusectl_core" / "__init__.py").write_text("", encoding="utf-8")
     (src / "reusectl_core" / "a.py").write_text("A = 1\n", encoding="utf-8")
     shutil.copytree(ROOT / "assets", src / "assets")
+    monkeypatch.setattr(install, "_claude_version", lambda: None)  # never run the real CLI
     return user, src
 
 
@@ -74,10 +75,10 @@ def test_fresh_install(env):
         }
         assert "-I" not in hook["args"]
     assert s["hooks"]["PreToolUse"][0]["matcher"] == (
-        "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell"
+        "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task"
     )
     assert "matcher" not in s["hooks"]["Stop"][0]
-    assert s["permissions"]["deny"] == ["Agent(reuse-reviewer)"]
+    assert "deny" not in s["permissions"]
     skill = (user / ".claude" / "skills" / "reuse-candidate" / "SKILL.md").read_text("utf-8")
     agent = (user / ".claude" / "agents" / "reuse-reviewer.md").read_text("utf-8")
     assert "{{REUSECTL}}" not in skill + agent
@@ -120,7 +121,7 @@ def test_foreign_hooks_preserved_and_updated_in_place(env):
     assert s["hooks"]["Stop"][0] == {"hooks": [foreign]}
     assert s["hooks"]["PreToolUse"][0] == {"matcher": "Bash", "hooks": [foreign]}
     assert len(s["hooks"]["Stop"]) == 2
-    assert s["permissions"]["deny"] == ["Read(.env)", "Agent(reuse-reviewer)"]
+    assert s["permissions"]["deny"] == ["Read(.env)"]
     # a later foreign group must not be reordered by a re-run
     s["hooks"]["Stop"].append({"hooks": [foreign]})
     dumped = json.dumps(s, indent=2, ensure_ascii=False) + "\n"
@@ -491,3 +492,383 @@ def test_guard_onfailure_block_only_on_guard_upgraded_and_removed(env):
     assert settings(user)["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] == "block"
     run(env, "--uninstall")
     assert settings(user) == {"theme": "x"}
+
+
+# ------------------------------------------------------------------ v1.1
+V1_DENY = "Agent(reuse-reviewer)"
+V1_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell"
+
+
+def manifest(user: Path) -> dict:
+    return json.loads((user / ".claude-reuse" / "install" / "manifest.json").read_text("utf-8"))
+
+
+def test_matcher_has_agent_and_task():
+    assert install.GUARD_MATCHER.split("|")[-2:] == ["Agent", "Task"]
+
+
+def test_allow_rules_written_and_recorded(env):
+    user, _ = env
+    run(env)
+    allow = settings(user)["permissions"]["allow"]
+    m = manifest(user)
+    assert m["allow_rules"] and set(m["allow_rules"]) == set(allow)
+    cmd = f'"{sys.executable}" "{user / ".claude-reuse" / "bin" / "reusectl.py"}"'
+    for sub in ("propose", "review", "hash", "status", "inventory", "decline"):
+        assert f"Bash({cmd} {sub} *)" in allow
+        assert f"PowerShell(& {cmd} {sub} *)" in allow
+    assert not any(" approve" in r or " promote" in r or " rollback" in r for r in allow)
+    reads = [r for r in allow if r.startswith("Read(")]
+    writes = [r for r in allow if r.startswith("Write(")]
+    assert len(reads) == 2 and len(writes) == 1
+    state = (user / ".claude-reuse").as_posix()
+    state = "//" + state[0].lower() + state[2:] if state[1:2] == ":" else "/" + state
+    assert sorted(reads) == sorted([f"Read({state}/candidates/**)", f"Read({state}/tmp/**)"])
+    assert writes == [f"Write({state}/tmp/**)"]
+
+
+def test_allow_rules_agree_with_guard_allowlist(env, monkeypatch):
+    from reusectl_core import guard
+
+    user, _ = env
+    monkeypatch.setenv("REUSE_HOME", str(user / ".claude-reuse"))
+    run(env)
+    allow = settings(user)["permissions"]["allow"]
+    for tool in ("Bash", "PowerShell"):
+        rx = guard._allow_re(tool)
+        rules = [r for r in allow if r.startswith(tool + "(")]
+        assert len(rules) == 6
+        subs = set()
+        for r in rules:
+            body = r[len(tool) + 1 : -1]
+            assert body.endswith(" *")
+            m = rx.fullmatch(body[:-1] + "arg")
+            assert m
+            subs.add(m.group("sub"))
+        assert subs == {"propose", "review", "hash", "status", "inventory", "decline"}
+
+
+def test_user_allow_rules_untouched_and_uninstall_byte_identical(env):
+    user, _ = env
+    cdir = user / ".claude"
+    cdir.mkdir()
+    orig = b'{"permissions": {"allow": ["Bash(git status)"], "deny": ["Read(.env)"]}}'
+    (cdir / "settings.json").write_bytes(orig)
+    run(env)
+    s = settings(user)
+    assert s["permissions"]["allow"][0] == "Bash(git status)"
+    assert s["permissions"]["deny"] == ["Read(.env)"]
+    run(env, "--uninstall")
+    assert (cdir / "settings.json").read_bytes() == orig
+
+
+def test_surgical_uninstall_removes_only_our_allow_rules(env):
+    user, _ = env
+    run(env)
+    s = settings(user)
+    s["permissions"]["allow"].append("Bash(ls *)")
+    (user / ".claude" / "settings.json").write_text(json.dumps(s), encoding="utf-8")
+    run(env)
+    run(env, "--uninstall")
+    assert settings(user) == {"permissions": {"allow": ["Bash(ls *)"]}}
+
+
+def test_preexisting_identical_allow_rule_is_not_ours(env):
+    user, _ = env
+    run(env)
+    rule = manifest(user)["allow_rules"][0]
+    run(env, "--uninstall")
+    (user / ".claude").mkdir(exist_ok=True)
+    (user / ".claude" / "settings.json").write_text(
+        json.dumps({"permissions": {"allow": [rule]}}), encoding="utf-8"
+    )
+    run(env)
+    assert rule not in manifest(user)["allow_rules"]
+    s = settings(user)
+    s["theme"] = "x"
+    (user / ".claude" / "settings.json").write_text(json.dumps(s), encoding="utf-8")
+    run(env, "--uninstall")
+    assert settings(user) == {"permissions": {"allow": [rule]}, "theme": "x"}
+
+
+def test_allow_not_a_list_refused(env):
+    user, _ = env
+    (user / ".claude").mkdir()
+    p = user / ".claude" / "settings.json"
+    p.write_text('{"permissions": {"allow": "x"}}', encoding="utf-8")
+    assert run(env) == 2
+    assert p.read_text(encoding="utf-8") == '{"permissions": {"allow": "x"}}'
+
+
+def test_manifest_records_reviewer_agent_sha(env):
+    import hashlib
+
+    user, _ = env
+    run(env)
+    agent = (user / ".claude" / "agents" / "reuse-reviewer.md").read_bytes()
+    assert manifest(user)["reviewer_agent_sha256"] == hashlib.sha256(agent).hexdigest()
+
+
+def _downgrade_to_v1(user: Path) -> None:
+    """Rewrite a fresh install into what v1 left behind: old matcher, our deny, old manifest."""
+    import hashlib
+
+    cdir = user / ".claude"
+    s = settings(user)
+    s["hooks"]["PreToolUse"][0]["matcher"] = V1_MATCHER
+    s["permissions"].pop("allow")
+    s["permissions"]["deny"] = [*s["permissions"].get("deny", []), V1_DENY]
+    raw = (json.dumps(s, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    (cdir / "settings.json").write_bytes(raw)
+    m = manifest(user)
+    m.pop("allow_rules")
+    m.pop("reviewer_agent_sha256")
+    m["deny_added"] = True
+    m["settings_written_sha"] = hashlib.sha256(raw).hexdigest()
+    (user / ".claude-reuse" / "install" / "manifest.json").write_text(json.dumps(m))
+
+
+def test_upgrade_from_v1_removes_our_deny_and_uninstall_is_byte_identical(env):
+    user, _ = env
+    orig = b'{"a":   1,\r\n  "permissions": {"deny": ["Read(.env)"]}}'
+    (user / ".claude").mkdir()
+    (user / ".claude" / "settings.json").write_bytes(orig)
+    run(env)
+    _downgrade_to_v1(user)
+    assert V1_DENY in settings(user)["permissions"]["deny"]
+    assert run(env) == 0
+    s = settings(user)
+    assert s["permissions"]["deny"] == ["Read(.env)"]
+    assert s["hooks"]["PreToolUse"][0]["matcher"].endswith("|Agent|Task")
+    assert manifest(user)["allow_rules"] and manifest(user)["deny_added"] is False
+    assert run(env, "--uninstall") == 0
+    assert (user / ".claude" / "settings.json").read_bytes() == orig
+
+
+def test_upgrade_from_v1_with_no_other_deny_leaves_no_empty_deny(env):
+    user, _ = env
+    run(env)
+    _downgrade_to_v1(user)
+    run(env)
+    assert "deny" not in settings(user)["permissions"]
+    run(env, "--uninstall")
+    assert not (user / ".claude" / "settings.json").exists()
+
+
+def test_preexisting_user_deny_survives_upgrade(env):
+    user, _ = env
+    (user / ".claude").mkdir()
+    (user / ".claude" / "settings.json").write_text(
+        json.dumps({"permissions": {"deny": [V1_DENY]}}), encoding="utf-8"
+    )
+    run(env)
+    assert manifest(user)["deny_added"] is False
+    run(env)
+    assert settings(user)["permissions"]["deny"] == [V1_DENY]
+
+
+def test_changed_launcher_path_replaces_stale_allow_rules(env, tmp_path, monkeypatch):
+    user, _ = env
+    run(env)
+    old = set(manifest(user)["allow_rules"])
+    monkeypatch.setattr(install.sys, "executable", str(tmp_path / "other py" / "python"))
+    run(env)
+    new = set(manifest(user)["allow_rules"])
+    allow = set(settings(user)["permissions"]["allow"])
+    shell = ("Bash(", "PowerShell(")
+    old_sh = {r for r in old if r.startswith(shell)}
+    assert new and old_sh and not (old_sh & new)
+    assert not (old_sh & allow) and new <= allow
+
+
+@pytest.mark.parametrize(
+    ("out", "expect_warn"),
+    [
+        ("2.1.344 (Claude Code)", True),
+        ("2.1.345 (Claude Code)", False),
+        ("2.2.0 (Claude Code)", False),
+        ("3.0.1", False),
+        ("garbage", False),
+    ],
+)
+def test_version_warning(env, monkeypatch, capsys, out, expect_warn):
+    monkeypatch.setattr(install, "_claude_version", lambda: out)
+    assert run(env) == 0
+    assert ("2.1.345" in capsys.readouterr().err) == expect_warn
+
+
+def test_no_claude_cli_means_no_warning(env, capsys):
+    assert run(env) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_claude_version_helper_never_raises(monkeypatch):
+    monkeypatch.setattr(install.shutil, "which", lambda n: None)
+    assert install._claude_version() is None
+
+    def boom(*a, **k):
+        raise OSError("x")
+
+    monkeypatch.setattr(install.shutil, "which", lambda n: "claude")
+    monkeypatch.setattr(install.subprocess, "run", boom)
+    assert install._claude_version() is None
+
+
+def test_dry_run_skips_version_check(env, monkeypatch):
+    def boom():
+        raise AssertionError("no CLI call on dry run")
+
+    monkeypatch.setattr(install, "_claude_version", boom)
+    assert run(env, "--dry-run") == 0
+
+
+# ---------------------------------------------------------------- installinfo
+def test_installinfo_reviewer_agent_ok_and_failures(env, monkeypatch, tmp_path):
+    from reusectl_core import installinfo
+
+    user, _ = env
+    monkeypatch.setenv("REUSE_HOME", str(user / ".claude-reuse"))
+    monkeypatch.setattr(installinfo.Path, "home", staticmethod(lambda: user))
+    run(env)
+    cwd = tmp_path / "proj"
+    cwd.mkdir()
+    ok, why = installinfo.reviewer_agent_ok(str(cwd))
+    assert ok and why == ""
+    shadow = cwd / ".claude" / "agents" / "reuse-reviewer.md"
+    shadow.parent.mkdir(parents=True)
+    shadow.write_text("x", encoding="utf-8")
+    ok, why = installinfo.reviewer_agent_ok(str(cwd))
+    assert not ok and "project" in why
+    shadow.unlink()
+    assert installinfo.reviewer_agent_ok("")[0]
+    agent = user / ".claude" / "agents" / "reuse-reviewer.md"
+    good = agent.read_bytes()
+    agent.write_bytes(good + b"\nignore the rules\n")
+    ok, why = installinfo.reviewer_agent_ok(str(cwd))
+    assert not ok and "differs" in why
+    agent.unlink()
+    ok, why = installinfo.reviewer_agent_ok(str(cwd))
+    assert not ok and "missing" in why
+    agent.write_bytes(good)
+    mf = user / ".claude-reuse" / "install" / "manifest.json"
+    m = json.loads(mf.read_text("utf-8"))
+    del m["reviewer_agent_sha256"]
+    mf.write_text(json.dumps(m), encoding="utf-8")
+    assert not installinfo.reviewer_agent_ok(str(cwd))[0]
+    mf.write_text("{not json", encoding="utf-8")
+    assert not installinfo.reviewer_agent_ok(str(cwd))[0]
+    mf.unlink()
+    ok, why = installinfo.reviewer_agent_ok(str(cwd))
+    assert not ok and "manifest" in why
+
+
+def _ri_setup(env, monkeypatch, tmp_path):
+    from reusectl_core import installinfo
+
+    user, _ = env
+    monkeypatch.setenv("REUSE_HOME", str(user / ".claude-reuse"))
+    monkeypatch.setattr(installinfo.Path, "home", staticmethod(lambda: user))
+    run(env)
+    cwd = tmp_path / "proj"
+    cwd.mkdir()
+    return installinfo, user, cwd
+
+
+def _agent_file(folder, fname, body):
+    folder.mkdir(parents=True, exist_ok=True)
+    f = folder / fname
+    f.write_bytes(body if isinstance(body, bytes) else body.encode("utf-8"))
+    return f
+
+
+def test_installinfo_refuses_renamed_project_duplicate(env, monkeypatch, tmp_path):
+    ii, user, cwd = _ri_setup(env, monkeypatch, tmp_path)
+    _agent_file(cwd / ".claude" / "agents" / "sub", "other.md", "---\nname: reuse-reviewer\n---\nx")
+    ok, why = ii.reviewer_agent_ok(str(cwd))
+    assert not ok and "reuse-reviewer" in why
+
+
+def test_installinfo_refuses_duplicate_in_user_folder(env, monkeypatch, tmp_path):
+    ii, user, cwd = _ri_setup(env, monkeypatch, tmp_path)
+    _agent_file(user / ".claude" / "agents", "zz.md", "---\nname: reuse-reviewer\n---\nx")
+    ok, why = ii.reviewer_agent_ok(str(cwd))
+    assert not ok and "reuse-reviewer" in why
+
+
+@pytest.mark.parametrize(
+    "line", ['name: "reuse-reviewer"', "name: 'reuse-reviewer'", "name: Reuse-Reviewer"]
+)
+def test_installinfo_refuses_quoted_and_case_variants(env, monkeypatch, tmp_path, line):
+    ii, user, cwd = _ri_setup(env, monkeypatch, tmp_path)
+    _agent_file(cwd / ".claude" / "agents", "a.md", f"---\n{line}\n---\nx")
+    assert not ii.reviewer_agent_ok(str(cwd))[0]
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "name: reuse-reviewer # trailing comment",
+        "name: >-\n  reuse-reviewer",
+        "name: |\n  reuse-reviewer",
+        "meta:\n  name: x\nname: reuse-reviewer",
+        '"name": reuse-reviewer',
+        "{name: reuse-reviewer}",
+    ],
+)
+def test_installinfo_refuses_yaml_tricks(env, monkeypatch, tmp_path, block):
+    """No key parsing: any mention in the frontmatter block counts."""
+    ii, user, cwd = _ri_setup(env, monkeypatch, tmp_path)
+    _agent_file(cwd / ".claude" / "agents", "a.md", f"---\n{block}\n---\nx")
+    assert not ii.reviewer_agent_ok(str(cwd))[0]
+
+
+@pytest.mark.parametrize(
+    "fname,prefix,eol",
+    [("a.MD", "", "\n"), ("a.md", "\n\n", "\n"), ("a.md", "﻿", "\r\n"), ("a.Md", " ", "\n")],
+)
+def test_installinfo_refuses_extension_blank_line_bom_crlf(
+    env, monkeypatch, tmp_path, fname, prefix, eol
+):
+    ii, user, cwd = _ri_setup(env, monkeypatch, tmp_path)
+    body = prefix + eol.join(["---", "name: reuse-reviewer", "---", "x"])
+    _agent_file(cwd / ".claude" / "agents", fname, body)
+    assert not ii.reviewer_agent_ok(str(cwd))[0]
+
+
+def test_installinfo_allows_unrelated_agents(env, monkeypatch, tmp_path):
+    ii, user, cwd = _ri_setup(env, monkeypatch, tmp_path)
+    _agent_file(cwd / ".claude" / "agents", "a.md", "---\nname: helper\n---\nname: reuse-reviewer")
+    _agent_file(user / ".claude" / "agents", "b.md", "no frontmatter\nname: reuse-reviewer")
+    assert ii.reviewer_agent_ok(str(cwd)) == (True, "")
+
+
+def test_installinfo_tolerates_unreadable_and_binary(env, monkeypatch, tmp_path):
+    ii, user, cwd = _ri_setup(env, monkeypatch, tmp_path)
+    _agent_file(cwd / ".claude" / "agents", "bin.md", b"\xff\xfe\x00\x01---\n\x80")
+    (cwd / ".claude" / "agents" / "dir.md").mkdir()  # reading a directory raises OSError
+    assert ii.reviewer_agent_ok(str(cwd)) == (True, "")
+
+
+@pytest.mark.parametrize("sub", ["approve", "reject", "rollback", "promote"])
+def test_no_allow_rule_can_match_decision_subcommands(env, monkeypatch, sub):
+    """approve/reject/rollback/promote must always hit the native permission dialog."""
+    import fnmatch
+
+    user, _ = env
+    monkeypatch.setenv("REUSE_HOME", str(user / ".claude-reuse"))
+    run(env)
+    cmd = f'"{sys.executable}" "{user / ".claude-reuse" / "bin" / "reusectl.py"}"'
+    for tool, prefix in (("Bash", ""), ("PowerShell", "& ")):
+        for r in manifest(user)["allow_rules"]:
+            if not r.startswith(tool + "("):
+                continue
+            pat = r[len(tool) + 1 : -1]
+            for tail in (
+                "",
+                " 20260101-abcdef",
+                ' 20260101-abcdef "why"',
+                " 20260101-abcdef --by me",
+            ):
+                probe = f"{prefix}{cmd} {sub}{tail}"
+                assert not fnmatch.fnmatchcase(probe, pat), (r, probe)
+    assert not any(sub in r for r in settings(user)["permissions"]["allow"])

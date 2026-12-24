@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -45,6 +46,16 @@ class Env:
         monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
         (rhome / "tmp").mkdir(parents=True, exist_ok=True)
 
+    def fake_install(self):
+        """What install.py leaves behind for the reviewer-definition check (manifest + agent)."""
+        agent = Path.home() / ".claude" / "agents" / "reuse-reviewer.md"
+        agent.parent.mkdir(parents=True, exist_ok=True)
+        agent.write_bytes(b"---\nname: reuse-reviewer\nmodel: opus\n---\n")
+        manifest = self.home / "install" / "manifest.json"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        sha = hashlib.sha256(agent.read_bytes()).hexdigest()
+        manifest.write_text(json.dumps({"reviewer_agent_sha256": sha}), encoding="utf-8")
+
     def install(self):
         """Copy launcher + package to REUSE_HOME/bin and use real subprocesses."""
         bin_dir = self.home / "bin"
@@ -86,16 +97,22 @@ class Env:
         out = self.hook("session", {"session_id": sid, "model": "claude-test-1", **kw})
         assert out == ""
 
-    def guard_bash(self, sid, argv, agent_type=""):
+    def guard_bash(self, sid, argv, agent_type="", agent_id="", model="", mode=""):
         command = " ".join([paths.reusectl_cmd(), *argv])
         payload = {
             "tool_name": "Bash",
             "session_id": sid,
             "cwd": str(self.ws),
             "agent_type": agent_type,
+            "agent_id": agent_id,
+            "model": model,
+            "permission_mode": mode,
             "tool_input": {"command": command},
         }
         return self.hook("guard", payload)
+
+    def decision(self, out):
+        return json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out else None
 
     def turn(self, sid, prompt=PROMPT):
         self.hook("capture", {"session_id": sid, "cwd": str(self.ws), "prompt": prompt})
@@ -149,11 +166,19 @@ class Env:
     def propose(self, cluster, sid="S1", name=NAME):
         self.session(sid)
         manifest, payload = self.draft(cluster, name)
-        assert self.guard_bash(sid, ["propose", manifest, payload]) == ""
+        assert self.guard_bash(sid, ["propose", manifest, payload], model="claude-sonnet-5-5") == ""
         p = self.run("propose", manifest, payload)
         return p, (CID_RE.search(p.stdout.decode()) or [None])[0]
 
-    def review(self, cid, sid="S2", verdict="approve-for-human", agent_type="reuse-reviewer"):
+    def review(
+        self,
+        cid,
+        sid="S2",
+        verdict="approve-for-human",
+        agent_type="reuse-reviewer",
+        agent_id="rev-1",
+        model="claude-opus-4-1",
+    ):
         self.session(sid, agent_type=agent_type)
         h = self.run("hash", cid).stdout.decode().strip()
         vf = self.tmp(f"review-{cid}.json")
@@ -161,7 +186,8 @@ class Env:
             json.dumps({"hash": h, "verdict": verdict, "blocking": [], "non_blocking": ["fine"]}),
             encoding="utf-8",
         )
-        assert self.guard_bash(sid, ["review", cid, vf.as_posix()], agent_type) == ""
+        out = self.guard_bash(sid, ["review", cid, vf.as_posix()], agent_type, agent_id, model)
+        assert out == "", out
         return self.run("review", cid, vf.as_posix())
 
     def status(self, cid):
@@ -170,7 +196,9 @@ class Env:
 
 @pytest.fixture
 def e2e(rhome, tmp_path, monkeypatch, capsys):
-    return Env(rhome, tmp_path, monkeypatch, capsys)
+    e = Env(rhome, tmp_path, monkeypatch, capsys)
+    e.fake_install()
+    return e
 
 
 @pytest.fixture
@@ -203,20 +231,19 @@ def test_full_flow(e2e, human, real):
     assert e2e.status(cid) == "inactive"
     assert list((e2e.home / "state" / "attest" / "used").glob("propose-*"))
 
-    # independent reviewer session S2
-    p = e2e.review(cid)
+    # the Opus reviewer subagent (same session is fine: identity is agent_id + model)
+    p = e2e.review(cid, sid="S1")
     assert p.returncode == 0, p.stderr
     assert e2e.status(cid) == "reviewed"
 
-    # human steps (in-process seam on every OS)
+    # human steps (in-process seam on every OS): approve is approve-and-install
     code, out, err = human("approve", cid, "--by", "tester")
-    assert code == 0, err
-    assert e2e.status(cid) == "approved"
-    code, out, err = human("promote", cid)
     assert code == 0, err
     target = e2e.ws / ".claude" / "skills" / NAME / "SKILL.md"
     assert target.is_file()
     assert e2e.status(cid) == "promoted"
+    assert not (e2e.tmp(NAME)).exists()  # cleanup of the proposal sources under REUSE_HOME/tmp
+    assert not (e2e.home / "candidates" / cid / "payload").exists()
     code, out, err = human("rollback", cid)
     assert code == 0, err
     assert not (e2e.ws / ".claude" / "skills" / NAME).exists()
@@ -244,21 +271,25 @@ def test_decline_flow(e2e):
     assert again.returncode == 1
 
 
-def test_review_from_creator_session_refused(e2e):
+def test_review_from_main_session_denied_by_guard(e2e):
     cluster = e2e.signal()
     p, cid = e2e.propose(cluster, sid="S1")
     assert p.returncode == 0
-    p = e2e.review(cid, sid="S1")
-    assert p.returncode == 1
-    assert b"independent" in p.stderr
+    e2e.session("S1")
+    h = e2e.run("hash", cid).stdout.decode().strip()
+    vf = e2e.tmp("v.json")
+    vf.write_text(json.dumps({"hash": h, "verdict": "approve-for-human"}), encoding="utf-8")
+    out = e2e.guard_bash("S1", ["review", cid, vf.as_posix()], model="claude-opus-4-1")
+    assert e2e.decision(out) == "deny"
+    assert e2e.run("review", cid, vf.as_posix()).returncode == 1  # and no attestation exists
     assert e2e.status(cid) == "inactive"
 
 
-def test_review_without_reviewer_agent_refused(e2e):
+def test_reviewer_in_the_same_session_as_the_creator_is_accepted(e2e):
     cluster = e2e.signal()
-    p, cid = e2e.propose(cluster)
-    p = e2e.review(cid, sid="S2", agent_type="")
-    assert p.returncode == 1 and b"reuse-reviewer" in p.stderr
+    p, cid = e2e.propose(cluster, sid="S1")
+    assert e2e.review(cid, sid="S1").returncode == 0
+    assert e2e.status(cid) == "reviewed"
 
 
 def test_review_without_guard_attestation_refused(e2e):
@@ -279,7 +310,10 @@ def test_verdict_swapped_after_guard_refused(e2e):
     h = e2e.run("hash", cid).stdout.decode().strip()
     vf = e2e.tmp(f"review-{cid}.json")
     vf.write_text(json.dumps({"hash": h, "verdict": "revise"}), encoding="utf-8")
-    assert e2e.guard_bash("S2", ["review", cid, vf.as_posix()], "reuse-reviewer") == ""
+    out = e2e.guard_bash(
+        "S2", ["review", cid, vf.as_posix()], "reuse-reviewer", "rev-1", "claude-opus-4-1"
+    )
+    assert out == "", out
     vf.write_text(json.dumps({"hash": h, "verdict": "approve-for-human"}), encoding="utf-8")
     p = e2e.run("review", cid, vf.as_posix())
     assert p.returncode == 1 and b"changed after" in p.stderr
@@ -304,8 +338,51 @@ def test_model_run_human_commands_denied_by_guard(e2e):
         ["reject", cid, "why"],
         ["verify-audit"],
     ):
-        out = json.loads(e2e.guard_bash("S1", argv))["hookSpecificOutput"]
-        assert out["permissionDecision"] == "deny", argv
+        for mode in ("", "auto", "acceptEdits"):  # only `default` may ask, and never for promote
+            out = e2e.guard_bash("S1", argv, mode=mode)
+            assert e2e.decision(out) == "deny", (argv, mode)
+    assert e2e.decision(e2e.guard_bash("S1", ["promote", cid], mode="default")) == "deny"
+
+
+def test_in_session_approve_reject_rollback_via_dialog_attestation(e2e):
+    """The guard asks in default mode and stamps an attestation; reusectl runs with no TTY."""
+    cluster = e2e.signal()
+    p, cid = e2e.propose(cluster)
+    assert e2e.review(cid).returncode == 0
+    out = e2e.guard_bash("S1", ["approve", cid], mode="default")
+    assert e2e.decision(out) == "ask", out
+    p = e2e.run("approve", cid)  # no --by, no TTY
+    assert p.returncode == 0, p.stderr
+    assert e2e.status(cid) == "promoted"
+    assert (e2e.ws / ".claude" / "skills" / NAME / "SKILL.md").is_file()
+    assert b"via=session" in (e2e.home / "state" / "candidates.json").read_bytes()
+    # the same attestation cannot be replayed
+    assert e2e.run("approve", cid).returncode == 1
+    out = e2e.guard_bash("S1", ["rollback", cid], mode="default")
+    assert e2e.decision(out) == "ask", out
+    assert e2e.run("rollback", cid).returncode == 0
+    assert e2e.status(cid) == "rolled-back"
+    assert not (e2e.ws / ".claude" / "skills" / NAME).exists()
+    assert e2e.run("verify-audit").returncode == 0
+
+
+def test_in_session_reject_via_dialog_attestation(e2e):
+    cluster = e2e.signal()
+    p, cid = e2e.propose(cluster)
+    out = e2e.guard_bash("S1", ["reject", cid, "unneeded"], mode="default")
+    assert e2e.decision(out) == "ask", out
+    assert e2e.run("reject", cid, "unneeded").returncode == 0
+    assert e2e.status(cid) == "rejected"
+    assert not e2e.tmp(NAME).exists()
+
+
+def test_non_attested_approve_without_tty_refused(e2e):
+    cluster = e2e.signal()
+    p, cid = e2e.propose(cluster)
+    assert e2e.review(cid).returncode == 0
+    p = e2e.run("approve", cid)
+    assert p.returncode == 1 and b"interactive" in p.stderr
+    assert e2e.status(cid) == "reviewed"
 
 
 @pytest.mark.slow
@@ -362,15 +439,13 @@ def _pty_run(args, answer, env):
 
 @needs_pty
 @pytest.mark.slow
-def test_pty_approve_promote_rollback(e2e):
+def test_pty_approve_rollback(e2e):
     e2e.install()
     cluster = e2e.signal()
     p, cid = e2e.propose(cluster)
     assert e2e.review(cid).returncode == 0
     base = [sys.executable, e2e.launcher]
     code, out = _pty_run([*base, "approve", cid, "--by", "tester"], cid, e2e.env)
-    assert code == 0, out
-    code, out = _pty_run([*base, "promote", cid], cid, e2e.env)
     assert code == 0, out
     assert (e2e.ws / ".claude" / "skills" / NAME / "SKILL.md").is_file()
     code, out = _pty_run([*base, "rollback", cid], cid, e2e.env)

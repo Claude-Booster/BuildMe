@@ -1,3 +1,5 @@
+> Amended by 2026-12-24-buildme-v1.1-in-session-review.md (v1.1): reviewer, approve/promote, cleanup and in-session confirmation changed. Item 13 of the v1.1 addendum replaced the Opus requirement with a capability ranking.
+
 # BuildMe — Design (v1)
 
 Status: APPROVED by owner 2026-12-07 (Opus builder check applied); implemented in v1. Supersedes `Claude_Code_Reuse_Governance_TechSpec.md` v1.0 where they differ (that file stays as the initial document).
