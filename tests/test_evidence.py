@@ -932,9 +932,11 @@ def test_consumed_expired_ticket_still_counts(cenv):
 
 def test_multibyte_worst_case_dryrun_refused_at_propose(cenv):
     p = cenv.payload("demo", "skill")
-    with open(p / "SKILL.md", "a", encoding="utf-8") as f:
-        f.write("filler line\n" * 930)  # ~11.5 KiB: under the instructions cap
-    assert 11_000 < (p / "SKILL.md").stat().st_size < evidence.MAX_INSTRUCTIONS_BYTES
+    doc = p / "SKILL.md"
+    size = doc.stat().st_size
+    with open(doc, "ab") as f:  # bytes: same size on every OS (no CRLF)
+        f.write(b"x" * (11_900 - size - 1) + b"\n")  # just under the instructions cap
+    assert doc.stat().st_size == 11_900 < evidence.MAX_INSTRUCTIONS_BYTES
     long_pos = BASE + " " + "\u65e5" * 1400  # ~4.3 KiB in UTF-8, under 1,500 characters
     with pytest.raises(LifecycleError, match="too large to dry-run"):
         propose(cenv, samples_file(cenv, bad(positive=[long_pos, POS[1]])), payload=p)
