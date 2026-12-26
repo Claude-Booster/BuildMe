@@ -24,7 +24,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import attest, audit, ledger_api, paths
+from . import attest, audit, ledger_api, lint, paths, tokens
 from . import inventory as inv
 from .hashing import _is_link, tree_hash
 from .io import write_json
@@ -35,7 +35,19 @@ REVIEWER_AGENT = "reuse-reviewer"
 VERDICTS = {"approve-for-human": "reviewed", "revise": "needs-revision", "reject": "rejected"}
 MAX_PAYLOAD_BYTES = 1_000_000
 MAX_PAYLOAD_FILES = 100
-PROTECTED = ("reuse-candidate", "reuse-reviewer", "reusectl", "claude-reuse", "buildme")
+SCHEMA = 2
+MAX_SAMPLES_BYTES = 64 * 1024
+MAX_SAMPLE_CHARS = 1500
+MAX_DRYRUN_DOC_BYTES = 12 * 1024
+CHECKED_TYPES = ("skill", "agent")
+PROTECTED = (
+    "reuse-candidate",
+    "reuse-reviewer",
+    "reuse-tester",
+    "reusectl",
+    "claude-reuse",
+    "buildme",
+)
 REQUIRED = ("name", "type", "scope", "target", "workspace", "cluster", "rationale", "dedup_report")
 OPTIONAL = ("tests",)
 TYPE_DIR = {"skill": "skills", "agent": "agents", "rule": "rules"}
@@ -241,6 +253,22 @@ def _cleanup(rec: dict) -> None:
             if isinstance(q, str) and q:
                 _safe_remove(q, tmp)
         _safe_remove(tmp / f"review-{cid}.json", tmp)
+        try:
+            leftovers = sorted(tmp.glob(f"evidence-{cid}-*"))
+        except OSError:
+            leftovers = []
+        for q in leftovers:
+            _safe_remove(q, tmp)
+        # samples and evidence echo the prompts: delete them, the hashes stay in the record
+        _safe_remove(_cdir(cid) / "samples.json", _cdir(cid))
+        _safe_remove(_cdir(cid) / "evidence", _cdir(cid))
+        attest_dir = paths.home() / "attest"
+        try:
+            tickets = sorted(attest_dir.glob(f"ticket-{cid}-*.json"))
+        except OSError:
+            tickets = []
+        for q in tickets:
+            _safe_remove(q, attest_dir)
     except Exception as e:  # noqa: BLE001 - never undo a decision
         _warn(f"cleanup failed: {type(e).__name__}")
 
@@ -306,7 +334,11 @@ def attest_key(argv: list[str]) -> str:
     """Attestation key for a guarded argv (subcommand first, interpreter stripped)."""
     if argv and argv[0] == "propose" and len(argv) >= 2:
         return attest.key_for("propose", argv[1])  # manifest path as typed
-    if argv and argv[0] in ("review", "approve", "reject", "rollback") and len(argv) >= 2:
+    if (
+        argv
+        and argv[0] in ("review", "approve", "reject", "rollback", "trial-input", "evidence")
+        and len(argv) >= 2
+    ):
         return attest.key_for(argv[0], argv[1])
     raise LifecycleError("command has no attestation key (expected propose/review arguments)")
 
@@ -512,6 +544,8 @@ def _integrity(
             or doc.get("verdict") != "approve-for-human"
         ):
             raise LifecycleError("review does not approve this payload/manifest")
+        if rec.get("schema") == SCHEMA:
+            _check_evidence_binding(rec, doc)
     if approval:
         ap = rec.get("approval")
         if not (
@@ -522,7 +556,42 @@ def _integrity(
             and ap.get("review_hash") == rec["review_hash"]
         ):
             raise LifecycleError("no valid approval bound to the current hashes")
+        if rec.get("schema") == SCHEMA and ap.get("evidence_hash") != rec.get("evidence_hash"):
+            raise LifecycleError("approval is not bound to the current evidence")
     return m
+
+
+def _check_evidence_binding(rec: dict, doc: dict) -> None:
+    cid = rec["id"]
+    eh = rec.get("evidence_hash")
+    if not eh or doc.get("evidence_hash") != eh:
+        raise LifecycleError("review is not bound to the evidence (evidence_hash mismatch)")
+    lj = _read_json(_cdir(cid) / "lint.json", "lint.json")
+    if _canon_hash(lj) != rec.get("lint_hash"):
+        raise LifecycleError("lint hash mismatch: lint.json was modified")
+    if rec.get("samples_hash"):
+        sj = _read_json(_cdir(cid) / "samples.json", "samples.json")
+        if _canon_hash(sj) != rec["samples_hash"]:
+            raise LifecycleError("samples hash mismatch: samples.json was modified")
+    if _evidence().evidence_hash(cid) != eh:
+        raise LifecycleError("evidence changed since the review (evidence_hash mismatch)")
+
+
+def checks_label(rec: dict) -> str:
+    """One-line description of the pre-review checks of a record (status and dialog)."""
+    if rec.get("schema") != SCHEMA:
+        return "no pre-review checks (pre-v1.3)"
+    if rec.get("checks") == "skipped":
+        return "pre-review checks skipped (privacy setting)"
+    if rec.get("type") in CHECKED_TYPES:
+        return "lint, trigger check and dry run"
+    return "lint (static validation) only"
+
+
+def _evidence():
+    from . import evidence
+
+    return evidence
 
 
 def _review_doc(rec: dict) -> dict | None:
@@ -559,6 +628,7 @@ def _show(rec: dict) -> None:
         *[f"  {f}" for f in _list_files(_cdir(rec["id"]) / "payload")],
         *_who("Creator", rec.get("creator")),
         *_who("Reviewer", review.get("reviewer") if review else None),
+        *_evidence().summary(rec),
         f"Verdict: {review.get('verdict') if review else None}",
         "Blocking: " + json.dumps(review.get("blocking") if review else None),
         "Non-blocking: " + json.dumps(review.get("non_blocking") if review else None),
@@ -618,6 +688,7 @@ def status(cid: str | None = None) -> list[dict]:
         row["reviewer_session"] = rv.get("session_id")
         row["reviewer_agent_id"] = rv.get("agent_id")
         row["reviewer_model"] = rv.get("model")
+        row["pre_review_checks"] = checks_label(r)
         row["note"] = SAME_TIER_NOTE if rv.get("same_tier") else None
         if row["note"] is None and not cr.get("model"):
             row["note"] = "creator tier unknown"
@@ -635,6 +706,107 @@ def _cleanup_paths(payload: Path, argv: list[str]) -> list[str]:
     return out
 
 
+def pre_review_checks_enabled() -> bool:
+    """False only when ~/.claude-reuse/config.json has `pre_review_checks` = false.
+
+    Any other value or a malformed file keeps the checks on (a bad file must never lower them).
+    """
+    try:
+        with open(paths.home() / "config.json", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return True
+    return not (isinstance(cfg, dict) and cfg.get("pre_review_checks") is False)
+
+
+def _samples_arg(argv: list[str]) -> str | None:
+    """Path after an optional trailing `--samples` in a propose argv."""
+    if len(argv) == 3:
+        return None
+    if len(argv) == 5 and argv[3] == "--samples" and argv[4]:
+        return argv[4]
+    raise LifecycleError("propose takes <manifest> <payload> [--samples <file>]")
+
+
+def _plain_text_ok(s: str) -> bool:
+    return all(c in "\n\t" or (ord(c) >= 32 and ord(c) != 127) for c in s)
+
+
+def _read_samples_file(raw: str) -> tuple[dict, str]:
+    """Validate the samples file (13.5) and return (stored doc, file path)."""
+    tmp = Path(os.path.realpath(paths.home() / "tmp"))
+    ap = os.path.normcase(os.path.abspath(raw))
+    rel = None
+    for base in (os.path.abspath(paths.home() / "tmp"), str(tmp)):
+        try:
+            rel = Path(ap).relative_to(Path(os.path.normcase(base)))
+            break
+        except ValueError:
+            continue
+    if rel is None or not rel.parts:
+        raise LifecycleError("samples file must be inside the reuse tmp directory")
+    cur = tmp
+    for part in rel.parts:
+        cur = cur / part
+        if not os.path.lexists(cur):
+            raise LifecycleError("samples file does not exist")
+        if _is_link(cur):
+            raise LifecycleError("samples file must not be a symlink or junction")
+    if not cur.is_file():
+        raise LifecycleError("samples file must be a regular file")
+    try:
+        if cur.stat().st_size > MAX_SAMPLES_BYTES:
+            raise LifecycleError(f"samples file is over {MAX_SAMPLES_BYTES} bytes")
+        data = cur.read_bytes()
+    except OSError as e:
+        raise LifecycleError(f"cannot read samples file: {e.strerror or e}") from None
+    if len(data) > MAX_SAMPLES_BYTES:
+        raise LifecycleError(f"samples file is over {MAX_SAMPLES_BYTES} bytes")
+    try:
+        doc = json.loads(data.decode("utf-8-sig"))
+    except ValueError:
+        raise LifecycleError("samples file is not valid UTF-8 JSON") from None
+    if not isinstance(doc, dict) or set(doc) != {"positive", "negative"}:
+        raise LifecycleError('samples must be {"positive": [...], "negative": [...]}')
+    out = {}
+    for key, lo, hi in (("positive", 2, 3), ("negative", 1, 2)):
+        items = doc[key]
+        if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
+            raise LifecycleError(f"samples '{key}' must be a list of strings")
+        if not lo <= len(items) <= hi:
+            raise LifecycleError(f"samples '{key}' needs {lo} to {hi} entries")
+        for x in items:
+            if not x.strip() or len(x) > MAX_SAMPLE_CHARS or not _plain_text_ok(x):
+                raise LifecycleError(
+                    f"each sample must be non-empty, at most {MAX_SAMPLE_CHARS} characters, "
+                    "with no control characters except newline and tab"
+                )
+        out[key] = [x.strip() for x in items]
+    folded = [x.casefold() for x in out["positive"] + out["negative"]]
+    if len(set(folded)) != len(folded):
+        raise LifecycleError("samples must be distinct (positives and negatives)")
+    return out, str(cur)
+
+
+def _check_sample_signatures(samples: dict, cluster: dict) -> None:
+    sig = cluster.get("sig")
+    if not isinstance(sig, list) or not sig:
+        raise LifecycleError("cluster has no stored signature to verify the samples against")
+    for x in samples["positive"]:
+        s = tokens.signature(x)
+        if s is None:
+            raise LifecycleError(
+                "a positive sample has no usable signature (needs 4 or more content words, "
+                "no leading '/', no governance words)"
+            )
+        if not tokens.similar(s, sig):
+            raise LifecycleError("sample does not match the repeated task")
+
+
+def _payload_texts(files: list[tuple[str, Path]]) -> dict[str, str]:
+    return {rel: full.read_bytes().decode("utf-8", errors="replace") for rel, full in files}
+
+
 def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
     m = _clean_manifest(manifest)
     payload = Path(payload)
@@ -646,6 +818,28 @@ def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
         if paths.is_within(payload, paths.home() / sub):
             raise LifecycleError("payload must not live inside the reuse state directories")
     files = _scan_payload(payload, m)
+    samples_raw = _samples_arg(argv)
+    checks = "enabled" if pre_review_checks_enabled() else "skipped"
+    checked = checks == "enabled" and m["type"] in CHECKED_TYPES
+    if samples_raw is not None and m["type"] not in CHECKED_TYPES:
+        raise LifecycleError("samples apply to skill and agent candidates only")
+    texts = _payload_texts(files)
+    lint_doc = lint.check(m["type"], m, texts, inv.inventory(m["workspace"]))
+    if lint_doc.get("errors"):
+        raise LifecycleError(
+            "static validation failed: " + "; ".join(str(e) for e in lint_doc["errors"][:8])
+        )
+    samples = samples_file = None
+    if checked:
+        doc_name = "SKILL.md" if m["type"] == "skill" else m["name"] + ".md"
+        if len(texts[doc_name].encode("utf-8")) > MAX_DRYRUN_DOC_BYTES:
+            raise LifecycleError("too large to dry-run; split it")
+        if samples_raw is None:
+            raise LifecycleError(
+                "samples are required (--samples <file>) unless pre_review_checks is false"
+            )
+        samples, samples_file = _read_samples_file(samples_raw)
+        _evidence().check_fit(m["name"], texts[doc_name], samples)
     with state_lock():
         cluster = ledger_api.get_cluster(m["cluster"])
         if not cluster:
@@ -662,6 +856,8 @@ def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
         if os.path.lexists(target):
             raise LifecycleError(f"target already exists: {target}")
         _check_collision(m["name"], m["workspace"], include_open=True)
+        if samples is not None:
+            _check_sample_signatures(samples, cluster)
         att = _consume(argv, "propose")
         sid = att.get("session_id")
         if not isinstance(sid, str) or not sid:
@@ -680,6 +876,9 @@ def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
         try:
             _copy_files(files, cdir / "payload")
             write_json(f"candidates/{cid}/manifest.json", m)
+            write_json(f"candidates/{cid}/lint.json", lint_doc)
+            if samples is not None:
+                write_json(f"candidates/{cid}/samples.json", samples)
             rec = {
                 "id": cid,
                 "status": "inactive",
@@ -693,7 +892,12 @@ def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
                 "payload_hash": tree_hash(cdir / "payload"),
                 "review_hash": None,
                 "creator": creator,
-                "cleanup": _cleanup_paths(payload, argv),
+                "cleanup": _cleanup_paths(payload, argv)
+                + ([os.path.realpath(samples_file)] if samples_file else []),
+                "schema": SCHEMA,
+                "checks": checks,
+                "lint_hash": _canon_hash(lint_doc),
+                "samples_hash": _canon_hash(samples) if samples is not None else None,
                 "created": time.time(),
             }
             data[cid] = rec
@@ -714,8 +918,40 @@ def propose(manifest: dict, payload, *, argv: list[str] | None = None) -> str:
             name=m["name"],
             payload_hash=rec["payload_hash"],
             session=sid,
+            checks=checks,
+            lint_warnings=len(lint_doc.get("warnings") or []),
         )
     return cid
+
+
+# ----------------------------------------------------------------------------- evidence commands
+def trial_input(cid: str, kind: str, n, *, argv: list[str] | None = None) -> str:
+    """Mint a trial ticket and return the prompt (attested; the ticket is what the guard checks)."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    with state_lock():
+        _get(cid)
+        _consume(argv, "trial-input")
+        return _evidence().mint_ticket(cid, kind, n)
+
+
+def void_trial_input(prompt: str) -> None:
+    """Withdraw the ticket of a prompt that could not be delivered (does not burn a run)."""
+    _evidence().void_ticket(prompt)
+
+
+def record_evidence(cid: str, kind: str, n, raw: bytes, *, argv: list[str] | None = None) -> None:
+    """Record a tester reply (attested: the attesting session must be the candidate's creator)."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    with state_lock():
+        _get(cid)
+        att = _consume(argv, "evidence")
+        _evidence().record(cid, kind, n, raw, session_id=att.get("session_id"))
+        audit.append("evidence", id=cid, kind=kind, n=n, session=att.get("session_id"))
+
+
+def evidence_show(cid: str) -> str:
+    _get(cid)
+    return _evidence().show(cid)
 
 
 # ----------------------------------------------------------------------------- review
@@ -740,6 +976,37 @@ def _verdict_fields(raw) -> tuple[dict, str, list, list]:
     return verdict, v, lists[0], lists[1]
 
 
+def _review_evidence_rules(rec: dict, v: str, blocking: list, non_blocking: list) -> str | None:
+    """v1.3 review rules (13.4, 13.8); returns the evidence hash to bind (None: pre-v1.3)."""
+    if rec.get("schema") != SCHEMA:
+        return None
+    ev = _evidence()
+    cid = rec["id"]
+    if ev.applies(rec):
+        missing = ev.presence_errors(rec)
+        if missing:
+            raise LifecycleError(
+                "evidence is incomplete, review refused: " + "; ".join(missing[:5])
+            )
+        mentioned = "\n".join(blocking + non_blocking)
+        absent = [
+            t
+            for t in ev.failed_trigger_tokens(cid)
+            if not re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", mentioned)
+        ]
+        if absent:
+            raise LifecycleError(
+                "every failed trigger run must be named in blocking or non_blocking; "
+                "missing: " + ", ".join(absent)
+            )
+        if v == "approve-for-human" and ev.positives_selected(cid) == 0:
+            raise LifecycleError(
+                "no positive sample selected this candidate in any trigger run; "
+                "an approve-for-human verdict is refused (revise or reject)"
+            )
+    return ev.evidence_hash(cid)
+
+
 def review(
     cid: str, verdict=None, *, argv: list[str] | None = None, verdict_bytes: bytes | None = None
 ) -> None:
@@ -760,6 +1027,7 @@ def review(
         _integrity(rec)
         if verdict.get("hash") != rec["payload_hash"]:
             raise LifecycleError("verdict hash does not match the payload hash")
+        ev_hash = _review_evidence_rules(rec, v, blocking, non_blocking)
         att = _consume(argv, "review")
         vsha = att.get("verdict_sha")
         if not isinstance(vsha, str) or not vsha:
@@ -799,6 +1067,7 @@ def review(
             "cluster": rec["cluster"],
             "blocking": blocking,
             "non_blocking": non_blocking,
+            **({"evidence_hash": ev_hash} if ev_hash else {}),
             "reviewer": {
                 "session_id": sid,
                 "agent_id": agent_id,
@@ -810,7 +1079,8 @@ def review(
         }
         write_json(f"candidates/{cid}/review.json", doc)
         new = VERDICTS[v]
-        _commit(cid, "review", new, review_hash=_canon_hash(doc), reviewer=doc["reviewer"])
+        extra = {"evidence_hash": ev_hash} if ev_hash else {}
+        _commit(cid, "review", new, review_hash=_canon_hash(doc), reviewer=doc["reviewer"], **extra)
         if new == "rejected":
             _reset_cluster(rec["cluster"], cid)
         elif new == "needs-revision":
@@ -905,6 +1175,8 @@ def approve(
             "manifest_hash": rec["manifest_hash"],
             "review_hash": rec["review_hash"],
         }
+        if rec.get("schema") == SCHEMA:
+            approval["evidence_hash"] = rec.get("evidence_hash")
         _commit(cid, "approve", "approved", approval=approval)
         audit.append("approved", id=cid, by=by, payload_hash=rec["payload_hash"], via=via)
         try:

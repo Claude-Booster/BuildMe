@@ -1,4 +1,4 @@
-"""Facts about the installed BuildMe reviewer agent (read-only; stdlib only)."""
+"""Facts about the installed BuildMe reviewer and tester agents (read-only; stdlib only)."""
 
 from __future__ import annotations
 
@@ -9,10 +9,11 @@ from pathlib import Path
 from . import paths
 
 AGENT_NAME = "reuse-reviewer"
+TESTER_NAME = "reuse-tester"
 
 
-def _mentions_reviewer(path: Path) -> bool:
-    """True when the leading `---` block of the file mentions the reviewer's name at all.
+def _mentions_reviewer(path: Path, name: str = AGENT_NAME) -> bool:
+    """True when the leading `---` block of the file mentions the agent's name at all.
 
     Deliberately no YAML parsing: comments, block scalars, nested keys, quoted keys and flow
     mappings all hide a `name:` from a line parser, so any mention in the block counts. This
@@ -31,11 +32,11 @@ def _mentions_reviewer(path: Path) -> bool:
         if line.strip() == "---":
             break
         block.append(line)
-    return AGENT_NAME in "\n".join(block).casefold()
+    return name in "\n".join(block).casefold()
 
 
-def _duplicates(folder: Path, skip: Path | None = None) -> Path | None:
-    """First agent file under folder (recursive, any `.md` case) that mentions the reviewer."""
+def _duplicates(folder: Path, skip: Path | None = None, name: str = AGENT_NAME) -> Path | None:
+    """First agent file under folder (recursive, any `.md` case) that mentions `name`."""
     try:
         files = sorted(p for p in folder.rglob("*") if p.suffix.lower() == ".md")
     except (OSError, ValueError):
@@ -43,9 +44,40 @@ def _duplicates(folder: Path, skip: Path | None = None) -> Path | None:
     for f in files:
         if skip is not None and f == skip:
             continue
-        if _mentions_reviewer(f):
+        if _mentions_reviewer(f, name):
             return f
     return None
+
+
+def _agent_ok(cwd: str, name: str, key: str) -> tuple[bool, str]:
+    if cwd:
+        try:
+            shadow = Path(cwd) / ".claude" / "agents" / f"{name}.md"
+            if shadow.exists() or shadow.is_symlink():
+                return False, f"a project-level {name} agent shadows the installed one"
+            dup = _duplicates(Path(cwd) / ".claude" / "agents", name=name)
+            if dup is not None:
+                return False, f"project agent file {dup} is also named {name}"
+        except (OSError, ValueError):
+            return False, "cannot inspect the project agents folder"
+    user_agents = Path.home() / ".claude" / "agents"
+    dup = _duplicates(user_agents, skip=user_agents / f"{name}.md", name=name)
+    if dup is not None:
+        return False, f"user agent file {dup} is also named {name}"
+    try:
+        manifest = json.loads((paths.home() / "install" / "manifest.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return False, "install manifest is missing or unreadable (run install.py)"
+    want = manifest.get(key) if isinstance(manifest, dict) else None
+    if not isinstance(want, str) or not want:
+        return False, f"install manifest has no {key} (run install.py)"
+    try:
+        data = (user_agents / f"{name}.md").read_bytes()
+    except OSError:
+        return False, f"installed {name} agent is missing"
+    if hashlib.sha256(data).hexdigest() != want:
+        return False, f"installed {name} agent differs from what the installer wrote"
+    return True, ""
 
 
 def reviewer_agent_ok(cwd: str) -> tuple[bool, str]:
@@ -56,31 +88,9 @@ def reviewer_agent_ok(cwd: str) -> tuple[bool, str]:
     sha256 differs from `reviewer_agent_sha256` in the install manifest, or the manifest
     or the agent file is missing or unreadable.
     """
-    if cwd:
-        try:
-            shadow = Path(cwd) / ".claude" / "agents" / f"{AGENT_NAME}.md"
-            if shadow.exists() or shadow.is_symlink():
-                return False, f"a project-level {AGENT_NAME} agent shadows the installed one"
-            dup = _duplicates(Path(cwd) / ".claude" / "agents")
-            if dup is not None:
-                return False, f"project agent file {dup} is also named {AGENT_NAME}"
-        except (OSError, ValueError):
-            return False, "cannot inspect the project agents folder"
-    user_agents = Path.home() / ".claude" / "agents"
-    dup = _duplicates(user_agents, skip=user_agents / f"{AGENT_NAME}.md")
-    if dup is not None:
-        return False, f"user agent file {dup} is also named {AGENT_NAME}"
-    try:
-        manifest = json.loads((paths.home() / "install" / "manifest.json").read_text("utf-8"))
-    except (OSError, ValueError):
-        return False, "install manifest is missing or unreadable (run install.py)"
-    want = manifest.get("reviewer_agent_sha256") if isinstance(manifest, dict) else None
-    if not isinstance(want, str) or not want:
-        return False, "install manifest has no reviewer_agent_sha256 (run install.py)"
-    try:
-        data = (user_agents / f"{AGENT_NAME}.md").read_bytes()
-    except OSError:
-        return False, f"installed {AGENT_NAME} agent is missing"
-    if hashlib.sha256(data).hexdigest() != want:
-        return False, f"installed {AGENT_NAME} agent differs from what the installer wrote"
-    return True, ""
+    return _agent_ok(cwd, AGENT_NAME, "reviewer_agent_sha256")
+
+
+def tester_agent_ok(cwd: str) -> tuple[bool, str]:
+    """Same checks for the reuse-tester agent (`tester_agent_sha256` in the manifest)."""
+    return _agent_ok(cwd, TESTER_NAME, "tester_agent_sha256")

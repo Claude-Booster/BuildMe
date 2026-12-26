@@ -37,6 +37,22 @@ An over-eager or prompt-injected Claude Code model, working through Claude Code 
 
 **Unchanged.** The model cannot approve, promote or write state on its own; every transition is hash-verified; the guard fails closed.
 
+## Changes in v1.3: pre-review checks
+
+**Evidence is advice.** The trigger check and dry run are a model reading text in a `reuse-tester` subagent, not the real skill selector or the real asset, and the launching session reports the results. BuildMe does not capture the tester's output itself (no `SubagentStop` capture), so a creating session that wanted to could record text that is not the tester's reply. Tickets prove a launch with BuildMe's exact prompt happened, not what it returned. The evidence is hash-bound and shown to the reviewer and in the dialog, but it is not an attested control.
+
+**Cherry-picking.** The creator could re-run until a sample passes. Tickets limit this to 2 launches per sample and payload hash, enforced by BuildMe, and all runs are kept and shown; a sample passes only if every run passed. Residual: the creator chooses which samples to submit.
+
+**Flattering negatives and paraphrased positives.** The creator writes the samples. Easy negatives make the trigger check look clean. Positives are bounded by a similarity check against the stored cluster signature, which stops unrelated prompts but allows paraphrase within the threshold. The reviewer is told to judge sample quality, and the dialog shows a sample count and the first 80 characters of each, which is not a guarantee of representativeness.
+
+**Injection through a sample prompt.** A sample could contain text telling the tester to answer a fixed JSON. Prompts are built by BuildMe with the sample inside delimited DATA blocks, and the tester is told to treat them as untrusted, but that is an instruction to a model, so the risk is residual. The tester has `tools: Glob` only, and the prompt forbids tool use; the guard denies any tester tool call its matcher sees, and the allowlist covers the rest.
+
+**Messages to a running tester.** As with the reviewer, the creating session can message a running tester. The tester is told to ignore later messages; that is not a technical control.
+
+**Privacy reversal.** v1.0 stored only salted token hashes. v1.3 stores sample prompts and tester replies in `candidates/<id>/samples.json` and `evidence/` (and `tmp/evidence-<id>-*`) until the candidate closes; cleanup deletes them and keeps hashes. The dialog shows a sample count and the start of each sample. If your prompts are sensitive, set `pre_review_checks` to `false`. Samples are written by Claude, but they paraphrase or copy your prompts and can contain what you typed.
+
+**Lint is the only hard gate.** Static validation is deterministic and refuses unsafe frontmatter (hooks, MCP servers, permission modes, broad tool grants, unknown keys), but it checks fields, not behaviour, and its parser is stricter than, and possibly different from, Claude Code's undocumented one. Everything else in this section is advisory.
+
 ## Version requirements
 
 - Claude Code 2.1.295 or later for `"onFailure": "block"` on the guard hook. On older versions a guard that times out does not block the call; how they treat the unknown field is unverified.

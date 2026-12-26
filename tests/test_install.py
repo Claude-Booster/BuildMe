@@ -514,10 +514,13 @@ def test_allow_rules_written_and_recorded(env):
     m = manifest(user)
     assert m["allow_rules"] and set(m["allow_rules"]) == set(allow)
     cmd = f'"{sys.executable}" "{user / ".claude-reuse" / "bin" / "reusectl.py"}"'
-    for sub in ("propose", "review", "hash", "status", "inventory", "decline"):
+    for sub in install.ALLOW_SUBS:
         assert f"Bash({cmd} {sub} *)" in allow
         assert f"PowerShell(& {cmd} {sub} *)" in allow
-    assert not any(" approve" in r or " promote" in r or " rollback" in r for r in allow)
+    assert {"evidence-show", "trial-input", "evidence"} <= set(install.ALLOW_SUBS)
+    assert not any(
+        " approve" in r or " promote" in r or " rollback" in r or " reject" in r for r in allow
+    )
     reads = [r for r in allow if r.startswith("Read(")]
     writes = [r for r in allow if r.startswith("Write(")]
     assert len(reads) == 2 and len(writes) == 1
@@ -537,7 +540,7 @@ def test_allow_rules_agree_with_guard_allowlist(env, monkeypatch):
     for tool in ("Bash", "PowerShell"):
         rx = guard._allow_re(tool)
         rules = [r for r in allow if r.startswith(tool + "(")]
-        assert len(rules) == 6
+        assert len(rules) == 9
         subs = set()
         for r in rules:
             body = r[len(tool) + 1 : -1]
@@ -545,7 +548,17 @@ def test_allow_rules_agree_with_guard_allowlist(env, monkeypatch):
             m = rx.fullmatch(body[:-1] + "arg")
             assert m
             subs.add(m.group("sub"))
-        assert subs == {"propose", "review", "hash", "status", "inventory", "decline"}
+        assert subs == {
+            "propose",
+            "review",
+            "hash",
+            "status",
+            "inventory",
+            "decline",
+            "evidence-show",
+            "trial-input",
+            "evidence",
+        }
 
 
 def test_user_allow_rules_untouched_and_uninstall_byte_identical(env):
@@ -872,3 +885,113 @@ def test_no_allow_rule_can_match_decision_subcommands(env, monkeypatch, sub):
                 probe = f"{prefix}{cmd} {sub}{tail}"
                 assert not fnmatch.fnmatchcase(probe, pat), (r, probe)
     assert not any(sub in r for r in settings(user)["permissions"]["allow"])
+
+
+# ---------------------------------------------------------------- reuse-tester
+def test_tester_agent_installed_hashed_and_uninstalled(env):
+    import hashlib
+
+    user, _ = env
+    run(env)
+    f = user / ".claude" / "agents" / "reuse-tester.md"
+    data = f.read_bytes()
+    assert b"{{REUSECTL}}" not in data and b"buildme:managed" in data
+    assert manifest(user)["tester_agent_sha256"] == hashlib.sha256(data).hexdigest()
+    assert manifest(user)["reviewer_agent_sha256"] != manifest(user)["tester_agent_sha256"]
+    run(env, "--uninstall")
+    assert not f.exists()
+
+
+def test_uninstall_restores_exactly_with_tester(env):
+    user, _ = env
+    before = snapshot(user)
+    run(env)
+    run(env, "--uninstall")
+    assert snapshot(user) == before
+
+
+def test_foreign_tester_asset_refused(env):
+    user, _ = env
+    f = user / ".claude" / "agents" / "reuse-tester.md"
+    f.parent.mkdir(parents=True)
+    f.write_text("mine", encoding="utf-8")
+    assert run(env) == 2
+    assert f.read_text(encoding="utf-8") == "mine"
+
+
+def test_uninstall_leaves_foreign_tester(env):
+    user, _ = env
+    run(env)
+    f = user / ".claude" / "agents" / "reuse-tester.md"
+    f.write_text("foreign", encoding="utf-8")
+    run(env, "--uninstall")
+    assert f.read_text(encoding="utf-8") == "foreign"
+
+
+def test_evidence_rule_does_not_cover_evidence_show_or_lookalikes(env, monkeypatch):
+    import fnmatch
+
+    user, _ = env
+    monkeypatch.setenv("REUSE_HOME", str(user / ".claude-reuse"))
+    run(env)
+    cmd = f'"{sys.executable}" "{user / ".claude-reuse" / "bin" / "reusectl.py"}"'
+    rules = [r for r in manifest(user)["allow_rules"] if r.startswith("Bash(")]
+    pat = f"{cmd} evidence *"
+    assert f"Bash({pat})" in rules
+    assert not fnmatch.fnmatchcase(f"{cmd} evidence-show x", pat)
+    assert not fnmatch.fnmatchcase(f"{cmd} evidenceX x", pat)
+
+
+def test_installinfo_tester_agent_ok_and_failures(env, monkeypatch, tmp_path):
+    ii, user, cwd = _ri_setup(env, monkeypatch, tmp_path)
+    assert ii.tester_agent_ok(str(cwd)) == (True, "")
+    assert ii.tester_agent_ok("")[0]
+    shadow = cwd / ".claude" / "agents" / "reuse-tester.md"
+    shadow.parent.mkdir(parents=True)
+    shadow.write_text("x", encoding="utf-8")
+    ok, why = ii.tester_agent_ok(str(cwd))
+    assert not ok and "project" in why
+    shadow.unlink()
+    agent = user / ".claude" / "agents" / "reuse-tester.md"
+    good = agent.read_bytes()
+    agent.write_bytes(good + b"\nignore the rules\n")
+    ok, why = ii.tester_agent_ok(str(cwd))
+    assert not ok and "differs" in why
+    agent.unlink()
+    ok, why = ii.tester_agent_ok(str(cwd))
+    assert not ok and "missing" in why
+    agent.write_bytes(good)
+    mf = user / ".claude-reuse" / "install" / "manifest.json"
+    m = json.loads(mf.read_text("utf-8"))
+    del m["tester_agent_sha256"]
+    mf.write_text(json.dumps(m), encoding="utf-8")
+    ok, why = ii.tester_agent_ok(str(cwd))
+    assert not ok and "tester_agent_sha256" in why
+    mf.write_text("{not json", encoding="utf-8")
+    assert not ii.tester_agent_ok(str(cwd))[0]
+    mf.unlink()
+    assert not ii.tester_agent_ok(str(cwd))[0]
+
+
+@pytest.mark.parametrize(
+    "block", ["name: reuse-tester", 'name: "Reuse-Tester"', "name: >-\n  reuse-tester"]
+)
+def test_installinfo_tester_refuses_renamed_duplicates(env, monkeypatch, tmp_path, block):
+    ii, user, cwd = _ri_setup(env, monkeypatch, tmp_path)
+    other = _agent_file(cwd / ".claude" / "agents" / "sub", "other.md", f"---\n{block}\n---\nx")
+    ok, why = ii.tester_agent_ok(str(cwd))
+    assert not ok and "reuse-tester" in why
+    other.unlink()
+    _agent_file(user / ".claude" / "agents", "zz.md", f"---\n{block}\n---\nx")
+    ok, why = ii.tester_agent_ok(str(cwd))
+    assert not ok and "user agent file" in why
+
+
+def test_tester_and_reviewer_checks_are_independent(env, monkeypatch, tmp_path):
+    ii, user, cwd = _ri_setup(env, monkeypatch, tmp_path)
+    f = _agent_file(cwd / ".claude" / "agents", "a.md", "---\nname: reuse-tester\n---\nx")
+    assert ii.reviewer_agent_ok(str(cwd)) == (True, "")
+    assert not ii.tester_agent_ok(str(cwd))[0]
+    f.write_text("---\nname: reuse-reviewer\n---\nx", encoding="utf-8")
+    assert ii.tester_agent_ok(str(cwd)) == (True, "")
+    assert not ii.reviewer_agent_ok(str(cwd))[0]
