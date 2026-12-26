@@ -28,9 +28,10 @@ FILE_TOOLS = {
 SHELL_TOOLS = ("Bash", "PowerShell")
 AGENT_TOOLS = ("Agent", "Task")
 REVIEWER = "reuse-reviewer"
+TESTER = "reuse-tester"
 _CAND_ID = r"[0-9]{8}-[0-9a-f]{6}"
 _REVIEW_PROMPT_RE = re.compile(rf"Review candidate {_CAND_ID}\.")
-SUBS = "status|inventory|propose|review|decline|hash"
+SUBS = "status|inventory|propose|review|decline|hash|trial-input|evidence-show|evidence"
 ASK_SUBDIRS = ("skills", "agents", "rules", "commands")
 ASK_NAMES = {"claude.md", "claude.local.md", "settings.json", "settings.local.json"}
 # Argument characters that could chain, substitute, redirect or break lines are excluded.
@@ -212,6 +213,11 @@ def _cstr(ctx: dict, key: str) -> str:
 def _is_reviewer(ctx: dict) -> bool:
     """Call made by the reuse-reviewer subagent (guard-visible agent_type and agent_id)."""
     return _cstr(ctx, "agent_type") == REVIEWER and bool(_cstr(ctx, "agent_id"))
+
+
+def _is_tester(ctx: dict) -> bool:
+    """Call made by the reuse-reviewer's sibling, the reuse-tester subagent."""
+    return _cstr(ctx, "agent_type") == TESTER
 
 
 def _file_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
@@ -422,6 +428,8 @@ def _shell_decision(tool: str, ti: dict, ctx: dict) -> tuple[str | None, str]:
     forms = _forms(cmd)
     if any(_CLAUDE_RE.search(f) and "reuse-rev" in f for f in forms):
         return "deny", "launching the reuse-reviewer via a shell is not allowed"
+    if any(_CLAUDE_RE.search(f) and "reuse-tes" in f for f in forms):
+        return "deny", "launching the reuse-tester via a shell is not allowed"
     # Cheap text check first: never reaches the (budgeted) filesystem scan when it hits.
     if any(_MENTION_RE.search(f) for f in forms) or _mentions_home_text(forms):
         rx = _allow_re(tool)
@@ -473,6 +481,17 @@ def _who(rec) -> str:
     )
 
 
+def _precheck_summary(rec: dict) -> str:
+    """Read-only pre-review summary (spec 5.6) for the approve dialog; never raises."""
+    try:
+        from . import evidence
+
+        lines = [str(x).strip() for x in evidence.summary(rec)]
+        return " | ".join(x for x in lines if x) or "pre-review summary unavailable"
+    except Exception:
+        return "pre-review summary unavailable"
+
+
 def _dialog_reason(sub: str, cid: str, argv: list[str]) -> str | None:
     """Rich text for the permission dialog, read from the candidate record; None means the
     id is unknown, the record is unreadable or its state does not allow `sub` (guard denies)."""
@@ -502,13 +521,14 @@ def _dialog_reason(sub: str, cid: str, argv: list[str]) -> str | None:
     ]
     if sub == "approve":
         parts.insert(1, "approve AND INSTALL")
+        parts.append(_precheck_summary(rec))
     else:
         parts.append(f"reason: {argv[2]}")
     return "; ".join(parts)
 
 
 def _allowed_reusectl(sub: str, cmd: str, start: int, ctx: dict) -> tuple[str | None, str]:
-    if sub not in ("propose", "review", *_ASK_STATES):
+    if sub not in ("propose", "review", "trial-input", "evidence", *_ASK_STATES):
         return None, ""
     try:
         argv = shlex.split(cmd[start:], posix=True)  # same argv reusectl sees
@@ -520,6 +540,20 @@ def _allowed_reusectl(sub: str, cmd: str, start: int, ctx: dict) -> tuple[str | 
     ask_reason = ""
     if sub == "propose" and reviewer:
         return "deny", "the reuse-reviewer must not propose candidates"
+    if (
+        sub == "propose"
+        and len(argv) > 3
+        and not (len(argv) == 5 and argv[3] == "--samples" and bool(argv[4]))
+    ):
+        return "deny", "propose: expected <manifest> <payload> [--samples <file>]"
+    if sub in ("trial-input", "evidence"):
+        if reviewer or _is_tester(ctx):
+            return "deny", f"{sub} may not be run by the {REVIEWER} or {TESTER} subagent"
+        want = 4 if sub == "trial-input" else 5
+        if len(argv) != want or argv[2] not in ("trigger", "dryrun") or not argv[3].isdigit():
+            return "deny", f"{sub}: unexpected arguments"
+        if sub == "evidence" and not argv[4]:
+            return "deny", f"{sub}: unexpected arguments"
     if sub == "review" and not (_is_reviewer(ctx) and _cstr(ctx, "model")):
         return "deny", "review may only be run by the reuse-reviewer subagent (agent id and model)"
     if sub in _ASK_STATES:
@@ -570,12 +604,52 @@ def _allowed_reusectl(sub: str, cmd: str, start: int, ctx: dict) -> tuple[str | 
     return None, ""
 
 
+def _tester_launch(ti: dict, ctx: dict) -> tuple[str | None, str]:
+    """Launch gate for the reuse-tester: BuildMe-built prompt (ticket), inherited model,
+    installed definition intact. The ticket is consumed last (single use)."""
+    prompt = ti.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return (
+            "deny",
+            f"the {TESTER} prompt must be the exact text printed by `reusectl trial-input`",
+        )
+    if ti.get("model") not in (None, ""):
+        return "deny", f"the {TESTER} must be launched without a model argument"
+    cwd = _cstr(ctx, "cwd")
+    try:
+        from . import installinfo
+
+        ok, why = installinfo.tester_agent_ok(cwd)
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        return "deny", f"the {TESTER} agent could not be verified ({type(exc).__name__})"
+    if not ok:
+        return "deny", f"the {TESTER} agent is not trusted: {why}"
+    try:
+        from . import evidence
+
+        ticket = evidence.consume_ticket(prompt)
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        return "deny", f"the {TESTER} prompt could not be checked ({type(exc).__name__})"
+    if not ticket:
+        return "deny", (
+            f"the {TESTER} prompt does not match a fresh `reusectl trial-input` ticket "
+            "(use its output verbatim, once)"
+        )
+    return None, ""
+
+
 def _agent_decision(ti, ctx: dict) -> tuple[str | None, str]:
-    """Gate the launch of the reuse-reviewer subagent; any other subagent is not our concern."""
+    """Gate the launch of the reuse-reviewer / reuse-tester subagents; others are ignored."""
     if not isinstance(ti, dict):
         return "deny", "malformed tool_input"
     st = ti.get("subagent_type")
-    if not isinstance(st, str) or st.strip().casefold() != REVIEWER:
+    if not isinstance(st, str):
+        return None, ""
+    if st.strip().casefold() == TESTER:
+        if st != TESTER:
+            return "deny", f"the {TESTER} subagent_type must be exactly '{TESTER}'"
+        return _tester_launch(ti, ctx)
+    if st.strip().casefold() != REVIEWER:
         return None, ""
     prompt = ti.get("prompt")
     if st != REVIEWER or not isinstance(prompt, str) or not _REVIEW_PROMPT_RE.fullmatch(prompt):
@@ -593,6 +667,8 @@ def _agent_decision(ti, ctx: dict) -> tuple[str | None, str]:
 def decide(tool: str, tool_input, ctx: dict) -> tuple[str | None, str]:
     """Return ("deny"|"ask"|None, reason). None means no decision (native flow)."""
     ctx = ctx if isinstance(ctx, dict) else {}
+    if _is_tester(ctx) and (tool in AGENT_TOOLS or tool in FILE_TOOLS or tool in SHELL_TOOLS):
+        return "deny", f"the {TESTER} subagent must not use tools"
     if tool in AGENT_TOOLS:
         return _agent_decision(tool_input, ctx)
     if tool not in FILE_TOOLS and tool not in SHELL_TOOLS:

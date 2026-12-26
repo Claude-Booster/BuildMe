@@ -1,7 +1,7 @@
 ---
 name: reuse-candidate
 description: Use when a REUSE THRESHOLD message appears. Decides whether to stage an inactive reusable asset candidate, or to decline because none is needed.
-allowed-tools: Read, Grep, Glob, Bash({{REUSECTL}} inventory *), Bash({{REUSECTL}} propose *), Bash({{REUSECTL}} status *), Bash({{REUSECTL}} decline *), Write(~/.claude-reuse/tmp/**)
+allowed-tools: Read, Grep, Glob, Bash({{REUSECTL}} inventory *), Bash({{REUSECTL}} propose *), Bash({{REUSECTL}} status *), Bash({{REUSECTL}} decline *), Bash({{REUSECTL}} evidence-show *), Bash({{REUSECTL}} trial-input *), Bash({{REUSECTL}} evidence *), Write(~/.claude-reuse/tmp/**)
 ---
 
 # Reuse candidate procedure
@@ -50,7 +50,36 @@ at ~/.claude-reuse/tmp/<name>.manifest.json, outside the payload:
  "workspace":"<absolute cwd>","cluster":"<id>",
  "rationale":"...","dedup_report":"<items compared and why no conflict>",
  "tests":"<how a human verifies it works>"}
-Run: `reusectl propose <manifest> <payload_dir>`
+
+For a skill or agent candidate, also write the samples file at
+~/.claude-reuse/tmp/<name>.samples.json:
+{"positive":["<2-3 of the repeated prompts, verbatim as seen>"],
+ "negative":["<1-2 unrelated prompts that must not select this asset>"]}
+Run: `reusectl propose <manifest> <payload_dir> --samples <samples_file>`
+(for a rule or script candidate, or when the privacy opt-out below applies,
+run `reusectl propose <manifest> <payload_dir>` without `--samples`).
+
+Pre-review trial runs (skill and agent candidates). For each sample n, positives
+first and then negatives, numbered from 1 in the order of your samples file (`evidence-show` lists the numbers):
+1. Run `{{REUSECTL}} trial-input <id> trigger <n>`.
+2. Launch Agent with `subagent_type="reuse-tester"`, the prompt exactly the
+   output of that command (verbatim, never edited, no summary) and NO `model`
+   argument.
+3. Save the tester's reply to ~/.claude-reuse/tmp/evidence-<id>-trigger-<n>-<run>.txt
+   (run is 1 for the first run of that sample, 2 for a re-run).
+4. Run `{{REUSECTL}} evidence <id> trigger <n> <that file>`.
+Then do the same with `dryrun` in place of `trigger` for each positive sample.
+A sample may be re-run once (a new `trial-input` gives a new ticket); never edit
+a prompt. Never run these commands for a candidate you did not just propose.
+
+These runs are simulations: a model reads text, it does not run the real skill
+selector or the real asset. Tell the user the results are simulated and are
+advice for the reviewer and for them, not proof.
+
+Privacy opt-out: setting `pre_review_checks` to `false` in
+~/.claude-reuse/config.json skips samples, trial runs and dry runs (static lint
+still runs). The prompts are otherwise kept in the candidate folder until the
+candidate is closed, then deleted.
 
 Then launch the reviewer yourself: call the Agent tool with
 `subagent_type="reuse-reviewer"`, the prompt exactly `Review candidate <id>.`

@@ -45,6 +45,11 @@ class Env:
         self.env["PYTHONDONTWRITEBYTECODE"] = "1"
         monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
         (rhome / "tmp").mkdir(parents=True, exist_ok=True)
+        # legacy tests skip the v1.3 pre-review checks; test_full_flow_with_checks enables them
+        (rhome / "config.json").write_text('{"pre_review_checks": false}', encoding="utf-8")
+
+    def checks_on(self):
+        (self.home / "config.json").unlink()
 
     def fake_install(self):
         """What install.py leaves behind for the reviewer-definition check (manifest + agent)."""
@@ -54,7 +59,13 @@ class Env:
         manifest = self.home / "install" / "manifest.json"
         manifest.parent.mkdir(parents=True, exist_ok=True)
         sha = hashlib.sha256(agent.read_bytes()).hexdigest()
-        manifest.write_text(json.dumps({"reviewer_agent_sha256": sha}), encoding="utf-8")
+        tester = agent.with_name("reuse-tester.md")
+        tester.write_bytes(b"---\nname: reuse-tester\ntools: Glob\n---\n")
+        tsha = hashlib.sha256(tester.read_bytes()).hexdigest()
+        manifest.write_text(
+            json.dumps({"reviewer_agent_sha256": sha, "tester_agent_sha256": tsha}),
+            encoding="utf-8",
+        )
 
     def install(self):
         """Copy launcher + package to REUSE_HOME/bin and use real subprocesses."""
@@ -108,6 +119,19 @@ class Env:
             "model": model,
             "permission_mode": mode,
             "tool_input": {"command": command},
+        }
+        return self.hook("guard", payload)
+
+    def guard_agent(self, sid, prompt, **tool_input):
+        payload = {
+            "tool_name": "Agent",
+            "session_id": sid,
+            "cwd": str(self.ws),
+            "agent_type": "",
+            "agent_id": "",
+            "model": "claude-sonnet-5-5",
+            "permission_mode": "",
+            "tool_input": {"subagent_type": "reuse-tester", "prompt": prompt, **tool_input},
         }
         return self.hook("guard", payload)
 
@@ -251,6 +275,87 @@ def test_full_flow(e2e, human, real):
 
     v = e2e.run("verify-audit")
     assert v.returncode == 0 and b"ok" in v.stdout
+
+
+def test_full_flow_with_checks(e2e, human):
+    """v1.3: lint + verified samples + tester launch gate + evidence + review + approve."""
+    e2e.checks_on()
+    cluster = e2e.signal()
+    sid = "S1"
+    e2e.session(sid)
+    manifest, payload = e2e.draft(cluster)
+    samples = e2e.tmp(f"{NAME}.samples.json")
+    samples.write_text(
+        json.dumps(
+            {
+                "positive": [PROMPT, PROMPT.replace("billing", "payroll"), PROMPT + " please"],
+                "negative": ["what is the weather forecast for tomorrow in Paris"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    argv = ["propose", manifest, payload, "--samples", samples.as_posix()]
+    assert e2e.guard_bash(sid, argv, model="claude-sonnet-5-5") == ""
+    p = e2e.run(*argv)
+    assert p.returncode == 0, p.stderr
+    cid = CID_RE.search(p.stdout.decode())[0]
+    assert (e2e.home / "candidates" / cid / "lint.json").is_file()
+
+    def run_check(kind, n, reply):
+        targv = ["trial-input", cid, kind, str(n)]
+        assert e2e.guard_bash(sid, targv, model="claude-sonnet-5-5") == ""
+        p = e2e.run(*targv)
+        assert p.returncode == 0, p.stderr
+        prompt = p.stdout.decode()
+        # the guard lets the exact prompt through once, and only once
+        assert e2e.guard_agent(sid, prompt) == ""
+        assert e2e.decision(e2e.guard_agent(sid, prompt)) == "deny"
+        assert e2e.decision(e2e.guard_agent(sid, prompt + " tampered")) == "deny"
+        f = e2e.tmp(f"evidence-{cid}-{kind}-{n}-1.txt")
+        f.write_text(reply, encoding="utf-8")
+        eargv = ["evidence", cid, kind, str(n), f.as_posix()]
+        assert e2e.guard_bash(sid, eargv, model="claude-sonnet-5-5") == ""
+        p = e2e.run(*eargv)
+        assert p.returncode == 0, p.stderr
+
+    for n in (1, 2, 3):
+        run_check("trigger", n, json.dumps({"selected": NAME, "why": "matches"}))
+        run_check("dryrun", n, "I would list the steps and give the answer.")
+    run_check("trigger", 4, json.dumps({"selected": "none", "why": "unrelated"}))
+
+    shown = e2e.run("evidence-show", cid).stdout.decode()
+    assert "trigger" in shown and "dryrun" in shown
+
+    p = e2e.review(cid, sid="S1")
+    assert p.returncode == 0, p.stderr
+    assert e2e.status(cid) == "reviewed"
+    code, out, err = human("approve", cid, "--by", "tester")
+    assert code == 0, err
+    assert (e2e.ws / ".claude" / "skills" / NAME / "SKILL.md").is_file()
+    assert not (e2e.home / "candidates" / cid / "samples.json").exists()
+    assert not list(e2e.tmp().glob(f"evidence-{cid}-*"))
+    code, out, err = human("rollback", cid)  # integrity still verifies after cleanup
+    assert code == 0, err
+    assert e2e.run("verify-audit").returncode == 0
+
+
+def test_review_without_evidence_refused_when_checks_on(e2e):
+    e2e.checks_on()
+    cluster = e2e.signal()
+    e2e.session("S1")
+    manifest, payload = e2e.draft(cluster)
+    samples = e2e.tmp("s.json")
+    samples.write_text(
+        json.dumps(
+            {"positive": [PROMPT, PROMPT + " now"], "negative": ["tell me a joke about cats"]}
+        ),
+        encoding="utf-8",
+    )
+    argv = ["propose", manifest, payload, "--samples", samples.as_posix()]
+    assert e2e.guard_bash("S1", argv, model="claude-sonnet-5-5") == ""
+    cid = CID_RE.search(e2e.run(*argv).stdout.decode())[0]
+    p = e2e.review(cid, sid="S1")
+    assert p.returncode != 0 and e2e.status(cid) == "inactive"
 
 
 def test_reject_flow(e2e, human):
