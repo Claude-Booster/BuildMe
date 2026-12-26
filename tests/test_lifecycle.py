@@ -1018,7 +1018,24 @@ def test_approve_ok_and_output(env, capsys):
     ):
         assert s in out, s
     assert "UTC" in out or "Z" in out
-    assert "Restart Claude Code" in out
+    assert "/reload-skills" in out and "Restart Claude Code to load it" not in out
+
+
+def test_load_hint_per_type():
+    skill = lifecycle.load_hint({"type": "skill", "name": "notes-sum"}, "/t")
+    assert "/reload-skills" in skill and "/notes-sum" in skill and "restart" in skill.lower()
+    assert "matches its description" in skill and "frontmatter" in skill
+    agent = lifecycle.load_hint({"type": "agent", "name": "risk-rev"}, "/t")
+    assert "use the risk-rev agent" in agent and "restart Claude Code" in agent
+    rule = lifecycle.load_hint({"type": "rule", "name": "r"}, "/t")
+    assert "next Claude Code session" in rule
+    script = lifecycle.load_hint({"type": "script", "name": "s", "target": "raw"}, "/w/scripts/s")
+    assert "never runs automatically" in script and "/w/scripts/s" in script
+    assert "raw" not in script and "run the script there" in script
+    assert lifecycle.load_hint({"type": "weird"}, "/t") == rule
+    assert lifecycle.load_hint({}, "/t") == rule
+    for hint in (skill, agent, rule, script):
+        assert "Restart Claude Code to load it" not in hint
 
 
 def test_approve_asks_once_with_install_wording(env, monkeypatch):
@@ -1074,7 +1091,7 @@ def test_approve_collision_refused_before_confirmation(env, monkeypatch):
     assert env.rec(cid)["status"] == "reviewed"
 
 
-def test_approve_install_failure_keeps_approval_and_payload(env, monkeypatch):
+def test_approve_install_failure_keeps_approval_and_payload(env, monkeypatch, capsys):
     cid = env.reviewed()
     say_id(env, cid)
 
@@ -1092,7 +1109,9 @@ def test_approve_install_failure_keeps_approval_and_payload(env, monkeypatch):
     assert not env.target(cid).exists()
     names = [e["event"] for e in env.events()]
     assert "approved" in names and "promoted" not in names
+    capsys.readouterr()
     lifecycle.promote(cid)  # the retry command
+    assert "/reload-skills" in capsys.readouterr().out
     assert env.rec(cid)["status"] == "promoted" and env.target(cid).is_dir()
     assert [e for e in env.events() if e["event"] == "promoted"][-1]["data"]["adopted"] is False
 
@@ -2558,7 +2577,8 @@ def test_attested_approve_installs_without_tty_or_typing(env, monkeypatch, capsy
     ev = [e for e in env.events() if e["event"] == "approved"][-1]["data"]
     assert ev["via"] == "session" and "via=session" in ev["by"]
     assert attest.peek_fresh(attest.key_for("approve", cid)) is None
-    assert "Restart Claude Code" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "approved and installed" in out and "/reload-skills" in out
 
 
 def test_attested_approve_uses_given_name_with_os_user(env, monkeypatch):

@@ -838,6 +838,35 @@ def _target_free(rec: dict) -> Path:
     return target
 
 
+def load_hint(rec: dict, target) -> str:
+    """How the installed asset takes effect (text only; nothing is reloaded by BuildMe).
+
+    Claude Code names a skill or agent from the `name:` in its own frontmatter, which
+    normally equals the manifest name; the text says so instead of asserting it.
+    """
+    kind, name = rec.get("type"), rec.get("name")
+    if kind == "skill":
+        return (
+            "Available now in this session. If it is not listed, run /reload-skills or restart "
+            "Claude Code (a first install into a new skills folder needs a restart). Invoke it "
+            f"by the name in its frontmatter (normally /{name}) or ask for it by name; Claude "
+            "may also pick it automatically when a request matches its description."
+        )
+    if kind == "agent":
+        return (
+            "Available now (the next delegation uses it). If Claude cannot find it, restart "
+            "Claude Code (a first install into a new agents folder needs a restart). Ask for "
+            f'it by the name in its frontmatter (normally "use the {name} agent"); automatic '
+            "delegation happens only when a request matches its description."
+        )
+    if kind == "script":
+        return (
+            f"It never runs automatically. Its files are in {target}; run the script there "
+            "explicitly."
+        )
+    return "Takes effect in your next Claude Code session (rules are loaded at launch)."
+
+
 def approve(
     cid: str, approver: str | None = None, *, argv=None, os_user: str | None = None
 ) -> None:
@@ -885,7 +914,7 @@ def approve(
                 f"approved {cid}, but the install failed: {e}. The approval is kept; "
                 f"fix the cause, then run: reusectl promote {cid}"
             ) from None
-    print(f"approved and installed {cid} -> {target}. Restart Claude Code to load it.")
+    print(f"approved and installed {cid} -> {target}.\n{load_hint(rec, target)}")
 
 
 def _install(staging: Path, target: Path, cid: str, is_file: bool) -> None:
@@ -1002,7 +1031,7 @@ def promote(cid: str) -> None:
     _confirm(cid, f"promote '{rec['name']}' to {target}")
     with state_lock():
         _do_install(cid, adopt=True)
-    print(f"promoted {cid} -> {target}. Restart Claude Code to load it.")
+    print(f"promoted {cid} -> {target}.\n{load_hint(rec, target)}")
 
 
 def _reset_cluster(cluster: str, cid: str) -> None:

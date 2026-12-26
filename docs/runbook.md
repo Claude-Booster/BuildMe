@@ -12,7 +12,14 @@ If the review is refused with "needs Claude Code 2.1.345 or later", update Claud
 
 ## Approve and activate
 
-In the session, say `approve <id>`. Claude Code shows a confirmation dialog with the asset, target, file count, hash prefix, verdict, reviewer model and agent id, and creator. Read it, then click Allow. Approval installs the asset immediately and cleans up the draft files. Restart Claude Code afterwards to load it.
+In the session, say `approve <id>`. Claude Code shows a confirmation dialog with the asset, target, file count, hash prefix, verdict, reviewer model and agent id, and creator. Read it, then click Allow. Approval installs the asset immediately and cleans up the draft files. BuildMe then prints how the new asset loads (below).
+
+### After approval: when does the new asset load?
+BuildMe does not reload the window or restart the session, and neither the terminal CLI nor VS Code offers a documented way to do that. It isn't needed for most assets (per the Claude Code docs; confirm in the live test):
+- **Skill / agent:** picked up in the running session. If it isn't listed or found, run `/reload-skills` (skills) or restart Claude Code. A first install that creates the `skills` or `agents` folder needs a restart.
+- **Rule:** loaded at launch; applies from your next session.
+- **Script:** never runs automatically; run it explicitly.
+- Available is not the same as invoked: Claude uses a skill or agent on its own only when a request matches its description. Name it explicitly to be sure.
 
 Terminal equivalent:
 
