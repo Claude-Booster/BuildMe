@@ -1587,6 +1587,56 @@ def test_approve_bad_argv_denied(rhome, ctx, cmd):
     assert shdec(rcmd(cmd), _dctx(ctx))[0] == "deny"
 
 
+def _set_rec(rhome, **extra):
+    p = rhome / "state" / "candidates.json"
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["c1"].update({"id": "c1", **extra})
+    p.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_approve_dialog_pre_v13_label(rhome, ctx):
+    _acand(rhome)
+    d, reason = shdec(rcmd("approve c1"), _dctx(ctx))
+    assert d == "ask" and "no pre-review checks (pre-v1.3)" in reason
+
+
+def test_approve_dialog_skipped_label(rhome, ctx):
+    _acand(rhome)
+    _set_rec(rhome, schema=2, checks="skipped")
+    d, reason = shdec(rcmd("approve c1"), _dctx(ctx))
+    assert d == "ask" and "pre-review checks skipped (privacy setting)" in reason
+
+
+def test_approve_dialog_schema2_shows_lint_summary(rhome, ctx):
+    _acand(rhome)
+    _set_rec(rhome, schema=2, checks="enabled")
+    (rhome / "candidates" / "c1" / "lint.json").write_text(
+        json.dumps({"errors": [], "warnings": ["w1", "w2"]}), encoding="utf-8"
+    )
+    d, reason = shdec(rcmd("approve c1"), _dctx(ctx))
+    assert d == "ask"
+    assert "Pre-review checks:" in reason and "0 errors, 2 warnings" in reason
+
+
+def test_approve_dialog_summary_failure_still_asks(rhome, ctx, monkeypatch):
+    from reusectl_core import evidence
+
+    def boom(rec):
+        raise RuntimeError("x")
+
+    _acand(rhome)
+    monkeypatch.setattr(evidence, "summary", boom)
+    d, reason = shdec(rcmd("approve c1"), _dctx(ctx))
+    assert d == "ask" and "pre-review summary unavailable" in reason
+    assert _ap_path("approve").exists()
+
+
+def test_reject_dialog_has_no_precheck_summary(rhome, ctx):
+    _acand(rhome)
+    _, reason = shdec(rcmd('reject c1 "why"'), _dctx(ctx))
+    assert "Pre-review" not in reason
+
+
 @pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
 def test_reject_default_mode_asks_and_shows_reason(rhome, ctx, tool):
     _acand(rhome)
@@ -1737,3 +1787,317 @@ def test_expired_approve_attestation_can_be_restamped_by_other_session(rhome, ct
     _age(attest.key_for("approve", "c1"), 901)
     assert shdec(rcmd("approve c1"), {**_dctx(ctx), "session_id": "B"})[0] == "ask"
     assert _rec(attest.key_for("approve", "c1"))["session_id"] == "B"
+
+
+# ---------------- v1.3: trial-input / evidence / evidence-show / --samples ----------------
+
+TCTX = {"agent_type": "reuse-tester", "agent_id": "ag-t", "model": "claude-sonnet-5-5"}
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize(
+    "sub,args,key_arg",
+    [
+        ("trial-input", "c1 trigger 2", "c1"),
+        ("trial-input", "c1 dryrun 1", "c1"),
+        ("evidence", "c1 trigger 2 g", "c1"),
+        ("evidence", "c1 dryrun 1 g", "c1"),
+    ],
+)
+def test_trial_and_evidence_attested_command_sha_bound(rhome, ws, ctx, tool, sub, args, key_arg):
+    c = {**ctx, "session_id": "sess-9", "agent_type": "general-purpose", "agent_id": "ag3"}
+    assert shdec(rcmd(f"{sub} {args}"), c, tool) == (None, "")
+    rec = _rec(attest.key_for(sub, key_arg))
+    assert rec["command_sha"] == attest.command_sha([sub, *args.split()])
+    assert rec["session_id"] == "sess-9" and rec["agent_id"] == "ag3"
+    assert attest.ttl_for(attest.key_for(sub, key_arg)) == 60
+    assert attest.consume(attest.key_for(sub, key_arg), [sub, *args.split()])
+
+
+def test_attestation_binds_exact_argv(rhome, ws, ctx):
+    assert shdec(rcmd("trial-input c1 trigger 2"), ctx) == (None, "")
+    with pytest.raises(attest.AttestError):
+        attest.consume(attest.key_for("trial-input", "c1"), ["trial-input", "c1", "trigger", "3"])
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize("sub", ["trial-input", "evidence"])
+@pytest.mark.parametrize("who", [REV, TCTX])
+def test_trial_and_evidence_denied_for_reviewer_and_tester(rhome, ws, ctx, tool, sub, who):
+    args = "c1 trigger 1" if sub == "trial-input" else "c1 trigger 1 g"
+    d, reason = shdec(rcmd(f"{sub} {args}"), {**ctx, **who}, tool)
+    assert d == "deny" and who["agent_type"] in reason
+    assert _no_attestations()
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "trial-input",
+        "trial-input c1",
+        "trial-input c1 trigger",
+        "trial-input c1 other 1",
+        "trial-input c1 trigger x",
+        "trial-input c1 trigger -1",
+        "trial-input c1 trigger 1 extra",
+        "evidence c1 trigger 1",
+        "evidence c1 bogus 1 g",
+        "evidence c1 trigger one g",
+        "evidence c1 trigger 1 g extra",
+        'evidence c1 trigger 1 ""',
+    ],
+)
+def test_trial_and_evidence_bad_shapes_denied(rhome, ws, ctx, cmd):
+    assert shdec(rcmd(cmd), ctx)[0] == "deny"
+    assert _no_attestations()
+
+
+@pytest.mark.parametrize("cmd", ["trial-input c1 trigger 1; ls", "evidence c1 trigger 1 f $X"])
+def test_trial_and_evidence_metachars_denied(rhome, ws, ctx, cmd):
+    assert shdec(rcmd(cmd), ctx)[0] == "deny"
+    assert _no_attestations()
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+def test_evidence_show_read_only_allowed_no_attestation(rhome, ws, ctx, rctx, tool):
+    for c in (ctx, rctx):
+        assert shdec(rcmd("evidence-show c1"), c, tool) == (None, "")
+    assert _no_attestations()
+
+
+def test_evidence_show_is_not_evidence(rhome, ws, ctx):
+    """The longer name must not fall into the attested `evidence` branch."""
+    assert shdec(rcmd("evidence-show"), ctx) == (None, "")
+    assert shdec(rcmd("evidence-shows c1"), ctx)[0] == "deny"
+    assert shdec(rcmd("evidences c1"), ctx)[0] == "deny"
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+def test_propose_with_samples_attested(rhome, ws, ctx, tool):
+    cmd = rcmd('propose "/m/manifest.json" "/p/payload" --samples "/h/tmp/s.samples.json"')
+    assert shdec(cmd, ctx, tool) == (None, "")
+    rec = _rec(attest.key_for("propose", "/m/manifest.json"))
+    assert rec["command_sha"] == attest.command_sha(
+        ["propose", "/m/manifest.json", "/p/payload", "--samples", "/h/tmp/s.samples.json"]
+    )
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "m p --samples",
+        "m p --sample s",
+        "m p s",
+        "m p --samples s extra",
+        "m p --samples s --samples t",
+        "m p --other s",
+        'm p --samples ""',
+    ],
+)
+def test_propose_bad_samples_shapes_denied(rhome, ws, ctx, tail):
+    assert shdec(rcmd(f"propose {tail}"), ctx)[0] == "deny"
+    assert _no_attestations()
+
+
+def test_propose_samples_denied_for_reviewer(rhome, ws, rctx):
+    assert shdec(rcmd("propose m p --samples s"), rctx)[0] == "deny"
+
+
+def test_approve_family_not_allowlisted_by_new_subs(rhome, ws, ctx):
+    """Adding subs must not weaken the decision commands (still dialog/deny)."""
+    for sub in ("approve", "reject", "rollback", "promote"):
+        assert shdec(rcmd(f"{sub} c1"), ctx)[0] in ("deny", "ask")
+
+
+# ---------------- v1.3: reuse-tester launch gate ----------------
+
+
+@pytest.fixture
+def ticket(monkeypatch):
+    """Stub evidence.consume_ticket; returns the list of prompts it was asked about."""
+    import types
+
+    import reusectl_core
+    from reusectl_core import installinfo
+
+    seen = []
+    state = {"result": {"id": CID, "kind": "trigger", "n": 1, "run": 1}, "exc": None}
+
+    def consume(prompt):
+        seen.append(prompt)
+        if state["exc"]:
+            raise state["exc"]
+        return state["result"]
+
+    mod = types.ModuleType("reusectl_core.evidence")
+    mod.consume_ticket = consume
+    monkeypatch.setitem(sys.modules, "reusectl_core.evidence", mod)
+    monkeypatch.setattr(reusectl_core, "evidence", mod, raising=False)
+    monkeypatch.setattr(installinfo, "tester_agent_ok", lambda cwd: (True, ""))
+    return types.SimpleNamespace(seen=seen, state=state)
+
+
+def _tl(prompt="PROMPT TEXT", **kw):
+    return {"subagent_type": "reuse-tester", "prompt": prompt, **kw}
+
+
+@pytest.mark.parametrize("tool", AGENT_TOOLS)
+def test_tester_launch_with_ticket_allowed(rhome, ctx, ticket, tool):
+    assert adec(tool, _tl(), ctx) == (None, "")
+    assert ticket.seen == ["PROMPT TEXT"]
+
+
+@pytest.mark.parametrize("tool", AGENT_TOOLS)
+@pytest.mark.parametrize("model", [None, ""])
+def test_tester_launch_absent_or_empty_model_allowed(rhome, ctx, ticket, tool, model):
+    assert adec(tool, _tl(model=model), ctx) == (None, "")
+
+
+@pytest.mark.parametrize("tool", AGENT_TOOLS)
+@pytest.mark.parametrize("model", ["opus", "haiku", "inherit", 5, ["opus"]])
+def test_tester_launch_with_model_denied_and_ticket_kept(rhome, ctx, ticket, tool, model):
+    d, reason = adec(tool, _tl(model=model), ctx)
+    assert d == "deny" and "model" in reason
+    assert ticket.seen == []  # the single-use ticket is not burnt by a refused launch
+
+
+@pytest.mark.parametrize("tool", AGENT_TOOLS)
+def test_tester_launch_without_matching_ticket_denied(rhome, ctx, ticket, tool):
+    ticket.state["result"] = None
+    d, reason = adec(tool, _tl(), ctx)
+    assert d == "deny" and "ticket" in reason
+
+
+@pytest.mark.parametrize("tool", AGENT_TOOLS)
+@pytest.mark.parametrize("exc", [RuntimeError("boom"), OSError("disk"), ValueError("x")])
+def test_tester_launch_fails_closed_when_consume_raises(rhome, ctx, ticket, tool, exc):
+    ticket.state["exc"] = exc
+    d, reason = adec(tool, _tl(), ctx)
+    assert d == "deny" and "could not be checked" in reason
+
+
+@pytest.mark.parametrize("tool", AGENT_TOOLS)
+def test_tester_launch_fails_closed_when_evidence_module_missing(
+    rhome, ctx, ticket, monkeypatch, tool
+):
+    import reusectl_core
+
+    monkeypatch.setitem(sys.modules, "reusectl_core.evidence", None)  # import raises ImportError
+    monkeypatch.delattr(reusectl_core, "evidence")
+    d, _ = adec(tool, _tl(), ctx)
+    assert d == "deny"
+
+
+@pytest.mark.parametrize("tool", AGENT_TOOLS)
+@pytest.mark.parametrize("prompt", [None, 5, "", "   ", ["x"]])
+def test_tester_launch_bad_prompt_denied(rhome, ctx, ticket, tool, prompt):
+    d, reason = adec(tool, _tl(prompt=prompt), ctx)
+    assert d == "deny" and "prompt" in reason
+    assert ticket.seen == []
+
+
+def test_tester_launch_missing_prompt_denied(rhome, ctx, ticket):
+    assert adec("Agent", {"subagent_type": "reuse-tester"}, ctx)[0] == "deny"
+
+
+@pytest.mark.parametrize("tool", AGENT_TOOLS)
+def test_tester_launch_shadowed_agent_denied_ticket_kept(rhome, ctx, ticket, monkeypatch, tool):
+    from reusectl_core import installinfo
+
+    monkeypatch.setattr(installinfo, "tester_agent_ok", lambda cwd: (False, "shadowed"))
+    d, reason = adec(tool, _tl(), ctx)
+    assert d == "deny" and "shadowed" in reason
+    assert ticket.seen == []
+
+
+def test_tester_launch_agent_check_exception_fails_closed(rhome, ctx, ticket, monkeypatch):
+    from reusectl_core import installinfo
+
+    def boom(cwd):
+        raise OSError("x")
+
+    monkeypatch.setattr(installinfo, "tester_agent_ok", boom)
+    assert adec("Agent", _tl(), ctx)[0] == "deny"
+
+
+def test_tester_launch_passes_cwd_to_agent_check(rhome, ctx, ticket, monkeypatch):
+    from reusectl_core import installinfo
+
+    got = []
+    monkeypatch.setattr(
+        installinfo, "tester_agent_ok", lambda cwd: (got.append(cwd), (True, ""))[1]
+    )
+    assert adec("Agent", _tl(), ctx) == (None, "")
+    assert got == [ctx["cwd"]]
+
+
+@pytest.mark.parametrize("name", ["Reuse-Tester", " reuse-tester", "reuse-tester "])
+def test_tester_launch_name_variants_denied(rhome, ctx, ticket, name):
+    ti = {"subagent_type": name, "prompt": "PROMPT TEXT"}
+    assert adec("Agent", ti, ctx)[0] == "deny"
+    assert ticket.seen == []
+
+
+def test_similar_subagent_names_not_gated(rhome, ctx, ticket):
+    ti = {"subagent_type": "reuse-tester-2", "prompt": "x", "model": "haiku"}
+    assert adec("Agent", ti, ctx) == (None, "")
+
+
+def test_reviewer_launch_unaffected_by_tester_gate(rhome, ctx):
+    ti = {"subagent_type": "reuse-reviewer", "prompt": f"Review candidate {CID}."}
+    assert adec("Agent", ti, ctx) == (None, "")
+
+
+def test_main_gates_tester_launch(rhome, ws, monkeypatch, capsys, ticket):
+    ok = {"subagent_type": "reuse-tester", "prompt": "PROMPT TEXT"}
+    assert run_main(monkeypatch, capsys, payload("Agent", ok, cwd=str(ws))) == ""
+    ticket.state["result"] = None
+    out = run_main(monkeypatch, capsys, payload("Agent", ok, cwd=str(ws)))
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+# ---------------- v1.3: tool calls by the reuse-tester are denied ----------------
+
+
+@pytest.mark.parametrize("tool", FILE_TOOLS)
+def test_tester_file_tools_denied(rhome, ctx, tool):
+    c = {**ctx, **TCTX}
+    d, reason = fdec(tool, rhome / "tmp" / "x.txt", c)
+    assert d == "deny" and "reuse-tester" in reason
+    assert fdec(tool, Path(ctx["cwd"]) / "f", c)[0] == "deny"
+    assert fdec(tool, Path(ctx["cwd"]) / "f", ctx) == (None, "")  # others unaffected
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize("cmd", ["ls", "echo hi"])
+def test_tester_shell_denied(rhome, ctx, tool, cmd):
+    assert shdec(cmd, {**ctx, **TCTX}, tool)[0] == "deny"
+    assert shdec(cmd, ctx, tool) == (None, "")
+
+
+@pytest.mark.parametrize("tool", AGENT_TOOLS)
+def test_tester_cannot_launch_agents(rhome, ctx, tool):
+    ti = {"subagent_type": "general-purpose", "prompt": "x"}
+    assert adec(tool, ti, {**ctx, **TCTX})[0] == "deny"
+    assert adec(tool, ti, ctx) == (None, "")
+
+
+def test_tester_deny_applies_even_without_agent_id(rhome, ctx):
+    c = {**ctx, "agent_type": "reuse-tester"}
+    assert shdec("ls", c)[0] == "deny"
+
+
+def test_tester_unmatched_tool_not_decided(rhome, ctx):
+    assert guard.decide("Glob", {"pattern": "*"}, {**ctx, **TCTX}) == (None, "")
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'claude --agent reuse-tester -p "x"',
+        "claude.exe --agent=reuse-tester",
+        "npx claude --agent REUSE-TESTER",
+    ],
+)
+def test_shell_launch_of_tester_denied(rhome, ctx, cmd):
+    assert shdec(cmd, ctx)[0] == "deny"

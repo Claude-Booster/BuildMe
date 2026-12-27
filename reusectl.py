@@ -52,8 +52,12 @@ def _parser() -> argparse.ArgumentParser:
         "inventory", help="list existing assets", description="list existing assets"
     )
     sp.add_argument("workspace", nargs="?", default=None)
-    add("propose", "stage a candidate", "manifest", "payload")
+    sp = add("propose", "stage a candidate", "manifest", "payload")
+    sp.add_argument("--samples", default=None, help="JSON file of sample prompts (inside tmp)")
     add("review", "record an independent review", "id", "verdict")
+    add("trial-input", "print the prompt for one trigger or dry run", "id", "kind", "n")
+    add("evidence", "record a trigger or dry-run reply", "id", "kind", "n", "file")
+    add("evidence-show", "show lint, samples and recorded runs of a candidate", "id")
     add("decline", "no asset needed for a cluster", "cluster", "reason")
     add("hash", "print the payload hash of a candidate", "id")
     sp = add("approve", "human: approve a reviewed candidate and install it", "id")
@@ -79,6 +83,18 @@ def _read_bytes(path: str, what: str) -> bytes:
         raise _lifecycle().LifecycleError(f"cannot read {what}: {e.strerror or e}") from None
 
 
+def _emit(text: str) -> None:
+    """Write text as UTF-8 bytes whatever the console locale (Claude Code reads UTF-8)."""
+    data = (text + "\n").encode("utf-8")  # encode first: nothing is written on failure
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is None:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+        return
+    buf.write(data)
+    buf.flush()
+
+
 def _dispatch(a: argparse.Namespace, argv: list[str]) -> int:
     lifecycle = _lifecycle()
     c = a.cmd
@@ -92,6 +108,20 @@ def _dispatch(a: argparse.Namespace, argv: list[str]) -> int:
         except ValueError:
             raise lifecycle.LifecycleError("manifest is not valid UTF-8 JSON") from None
         print("proposed " + lifecycle.propose(manifest, a.payload, argv=argv))
+    elif c == "trial-input":
+        prompt = lifecycle.trial_input(a.id, a.kind, a.n, argv=argv)
+        try:
+            _emit(prompt)
+        except BaseException:
+            lifecycle.void_trial_input(prompt)  # undelivered: the run must not count
+            raise
+    elif c == "evidence":
+        lifecycle.record_evidence(
+            a.id, a.kind, a.n, _read_bytes(a.file, "evidence file"), argv=argv
+        )
+        print(f"recorded {a.kind} evidence for {a.id} sample {a.n}")
+    elif c == "evidence-show":
+        _emit(lifecycle.evidence_show(a.id))
     elif c == "review":
         lifecycle.review(a.id, argv=argv, verdict_bytes=_read_bytes(a.verdict, "verdict"))
         print(f"reviewed {a.id}")

@@ -13,7 +13,7 @@ SIMILARITY_NUM, SIMILARITY_DEN = 3, 5  # 0.6, compared in integers to avoid floa
 MAX_CHARS = 50_000  # bound work on huge prompts
 MAX_TOKENS = 64  # distinct tokens kept per signature
 STOPLIST = frozenset("continue yes ok go ahead proceed retry again thanks".split())
-GOVERNANCE = ("reusectl", "claude-reuse", "reuse-reviewer", "reuse threshold")
+GOVERNANCE = ("reusectl", "claude-reuse", "reuse-reviewer", "reuse-tester", "reuse threshold")
 
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+|\bwww\.\S+", re.IGNORECASE)
 _WORD = re.compile(r"\w+", re.UNICODE)

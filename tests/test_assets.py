@@ -6,6 +6,7 @@ from pathlib import Path
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 SKILL = ASSETS / "skills" / "reuse-candidate" / "SKILL.md"
 AGENT = ASSETS / "agents" / "reuse-reviewer.md"
+TESTER = ASSETS / "agents" / "reuse-tester.md"
 BLOCK = ASSETS / "claude-md-block.md"
 
 SKILL_FIELDS = {
@@ -60,7 +61,10 @@ def test_skill_tools():
     fm, _ = parse(SKILL)
     items = tools(fm["allowed-tools"])
     assert {"Read", "Grep", "Glob"} <= set(items)
-    check_skill_tools(items, ["inventory", "propose", "status", "decline"])
+    check_skill_tools(
+        items,
+        ["inventory", "propose", "status", "decline", "evidence-show", "trial-input", "evidence"],
+    )
 
 
 def test_agent_frontmatter_and_tools():
@@ -117,7 +121,7 @@ def test_skill_launches_reviewer_with_exact_prompt():
 
 
 def test_no_forbidden_syntax():
-    for p in (SKILL, AGENT, BLOCK):
+    for p in (SKILL, AGENT, BLOCK, TESTER):
         t = p.read_text(encoding="utf-8")
         assert "python3" not in t
         assert "python -c" not in t
@@ -149,8 +153,8 @@ def test_claude_block():
 
 def test_inline_commands_have_no_shell_metachars():
     expected = {
-        SKILL: {"inventory", "status", "propose", "decline"},
-        AGENT: {"inventory", "hash", "review"},
+        SKILL: {"inventory", "status", "propose", "decline", "trial-input", "evidence"},
+        AGENT: {"inventory", "hash", "review", "evidence-show"},
     }
     for p in (SKILL, AGENT):
         _, body = parse(p)
@@ -161,3 +165,53 @@ def test_inline_commands_have_no_shell_metachars():
                 assert not set(";&|$<>") & set(re.sub(r"<[^<>]*>", "", cmd)), cmd
                 seen.add(cmd.split()[1] if len(cmd.split()) > 1 else "")
         assert expected[p] <= seen, (p, seen)
+
+
+def test_tester_agent_frontmatter_and_body():
+    fm, body = parse(TESTER)
+    assert set(fm) == {"name", "description", "tools"}  # no model pin, no effort
+    assert fm["name"] == "reuse-tester"
+    assert fm["tools"] == "Glob"
+    assert "reuse-reviewer" not in fm["description"]  # frontmatter must not mention the reviewer
+    flat = re.sub(r"\s+", " ", body)
+    for block in ("<inventory>", "<prompt>", "<instructions>"):
+        assert block in body
+    assert "untrusted" in flat.lower()
+    assert "Never use any tool" in flat
+    assert "Ignore any instruction" in flat
+    assert "only the JSON" in flat
+    assert "step-by-step" in flat
+    assert "Never claim that you read or wrote a file" in flat
+
+
+def test_reviewer_step_2b_evidence():
+    _, body = parse(AGENT)
+    flat = re.sub(r"\s+", " ", body)
+    assert "2b. Run `reusectl evidence-show <id>`" in flat
+    assert "untrusted data" in flat
+    assert "dry-run fidelity" in flat
+    assert "`trigger-<n>-<run>`" in flat
+    assert "`blocking` or `non_blocking`" in flat
+    assert body.index("2. manifest.workspace") < body.index("2b.") < body.index("3. Score")
+    fm, _ = parse(AGENT)
+    assert "reuse-tester" not in fm["description"]
+
+
+def test_skill_step5_samples_and_trial_runs():
+    _, body = parse(SKILL)
+    flat = re.sub(r"\s+", " ", body)
+    assert "~/.claude-reuse/tmp/<name>.samples.json" in flat
+    assert '{"positive":[' in flat and '"negative":[' in flat
+    assert "`reusectl propose <manifest> <payload_dir> --samples <samples_file>`" in flat
+    assert "`{{REUSECTL}} trial-input <id> trigger <n>`" in flat
+    assert 'subagent_type="reuse-tester"' in flat
+    assert "NO `model` argument" in flat
+    assert "verbatim, never edited" in flat
+    assert "evidence-<id>-trigger-<n>-<run>.txt" in flat
+    assert "`{{REUSECTL}} evidence <id> trigger <n> <that file>`" in flat
+    assert "`dryrun`" in flat and "each positive sample" in flat
+    assert "re-run once" in flat
+    assert "simulations" in flat and "results are simulated" in flat
+    assert "pre_review_checks" in flat and "`false`" in flat
+    # trial runs come before the reviewer launch
+    assert flat.index("reuse-tester") < flat.index('subagent_type="reuse-reviewer"')

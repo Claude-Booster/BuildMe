@@ -83,6 +83,10 @@ class Env:
             shutil.copy(FIX / "agent" / "agent.md", d / f"{name}.md")
         else:
             shutil.copytree(FIX / "script", d, dirs_exist_ok=True)
+        doc = d / "SKILL.md" if type == "skill" else d / f"{name}.md"
+        if type != "script" and doc.is_file():  # keep the frontmatter name equal to the manifest
+            text = doc.read_text("utf-8")
+            doc.write_text(text.replace("name: demo", f"name: {name}", 1), "utf-8", newline="")
         return d
 
     def target_rel(self, name, type):
@@ -289,6 +293,9 @@ class Env:
 def env(rhome, tmp_path, monkeypatch):
     e = Env(rhome, tmp_path)
     e.mp = monkeypatch
+    # the legacy suite proposes without samples: opt out of the v1.3 sample/trigger/dry-run checks
+    rhome.mkdir(parents=True, exist_ok=True)
+    (rhome / "config.json").write_text('{"pre_review_checks": false}', encoding="utf-8")
     monkeypatch.setattr(lifecycle, "_reviewer_agent_ok", lambda cwd: (True, ""))
     monkeypatch.setattr(lifecycle, "_reviewer_model_ok", fake_model_policy)
     monkeypatch.setattr(ledger_api, "get_cluster", e.ledger.get_cluster)
@@ -463,9 +470,7 @@ def test_collision_cross_scope_agent_vs_skill(env):
     (env.ws / ".claude" / "agents").mkdir(parents=True)
     (env.ws / ".claude" / "agents" / "demo.md").write_text("x", "utf-8")
     with pytest.raises(LifecycleError, match="collision"):
-        env.propose(
-            "DEMO", "skill", manifest=env.manifest("DEMO", "skill"), payload=env.payload("DEMO")
-        )
+        env.propose("demo", "skill")  # lint requires lowercase names, so no case difference
 
 
 def test_collision_plugin(env):

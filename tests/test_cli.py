@@ -38,6 +38,9 @@ SUBS = [
     "rollback",
     "reject",
     "verify-audit",
+    "trial-input",
+    "evidence",
+    "evidence-show",
 ]
 CID = "20260101-abcdef"
 
@@ -87,6 +90,10 @@ def test_top_level_help_lists_all(monkeypatch, capsys):
         ["decline", "c1"],
         ["reject", "id"],
         ["status", "a", "b"],
+        ["trial-input", CID, "trigger"],
+        ["evidence", CID, "trigger", "1"],
+        ["evidence-show"],
+        ["propose", "m", "p", "--samples"],
     ],
 )
 def test_bad_args_exit_2_with_usage_no_traceback(rhome, args, monkeypatch, capsys):
@@ -197,11 +204,11 @@ def test_allowed_tools_patterns_give_no_decision(rhome):
     line = next(ln for ln in text.splitlines() if ln.startswith("allowed-tools:"))
     rendered = line.replace("{{REUSECTL}}", paths.reusectl_cmd())
     pats = [t[len("Bash(") : -1] for t in rendered.split(", ") if t.startswith("Bash(")]
-    assert len(pats) == 4
+    assert len(pats) == 7
     for pat in pats:
         ctx = {"session_id": "s", "cwd": str(rhome)}
         decision, _ = guard.decide("Bash", {"command": pat}, ctx)
-        assert decision is None, pat
+        assert decision in (None, "deny"), pat  # never an auto-allow
 
 
 # ------------------------------------------------------------------ slow subprocess smoke
@@ -276,3 +283,68 @@ def test_guard_fails_closed_when_core_module_broken(rhome, tmp_path, broken):
     for sub in ("capture", "stop", "session"):
         q = run(sub, b'{"session_id":"s","prompt":"x"}')
         assert q.returncode == 0 and q.stdout == b"", sub
+
+
+# ------------------------------------------------------------------ v1.3 evidence subcommands
+def test_propose_passes_samples_and_argv(rhome, tmp_path, monkeypatch, capsys):
+    seen = {}
+    lc = reusectl._lifecycle()
+
+    def fake(manifest, payload, *, argv=None):
+        seen.update(manifest=manifest, payload=payload, argv=argv)
+        return "20260101-abcdef"
+
+    monkeypatch.setattr(lc, "propose", fake)
+    mf = tmp_path / "m.json"
+    mf.write_text('{"name": "x"}', "utf-8")
+    code, out, _ = _main(
+        ["propose", str(mf), str(tmp_path), "--samples", "s.json"], monkeypatch, capsys
+    )
+    assert code == 0 and "proposed 20260101-abcdef" in out
+    assert seen["argv"][-2:] == ["--samples", "s.json"] and seen["manifest"] == {"name": "x"}
+
+
+@pytest.mark.parametrize("args", [["trial-input", CID, "trigger", "1"], ["evidence-show", CID]])
+def test_evidence_subs_unknown_candidate_clean(rhome, args, monkeypatch, capsys):
+    code, _, err = _main(args, monkeypatch, capsys)
+    assert code == 1 and "Traceback" not in err and len(err.strip().splitlines()) == 1
+
+
+def test_evidence_missing_file_clean(rhome, tmp_path, monkeypatch, capsys):
+    code, _, err = _main(
+        ["evidence", CID, "trigger", "1", str(tmp_path / "nope.txt")], monkeypatch, capsys
+    )
+    assert code == 1 and "Traceback" not in err
+
+
+def test_trial_input_and_evidence_dispatch(rhome, tmp_path, monkeypatch, capsys):
+    lc = reusectl._lifecycle()
+    calls = []
+
+    def fake_trial(cid, kind, n, argv=None):
+        calls.append(("t", cid, kind, n))
+        return "PROMPT"
+
+    def fake_record(cid, kind, n, raw, argv=None):
+        calls.append(("e", cid, kind, n, raw))
+
+    monkeypatch.setattr(lc, "trial_input", fake_trial)
+    monkeypatch.setattr(lc, "record_evidence", fake_record)
+    monkeypatch.setattr(lc, "evidence_show", lambda cid: f"SHOW {cid}")
+    code, out, _ = _main(["trial-input", CID, "trigger", "2"], monkeypatch, capsys)
+    assert code == 0 and out.strip() == "PROMPT"
+    f = tmp_path / "r.txt"
+    f.write_bytes(b"reply")
+    code, out, _ = _main(["evidence", CID, "dryrun", "1", str(f)], monkeypatch, capsys)
+    assert code == 0 and "recorded dryrun evidence" in out
+    code, out, _ = _main(["evidence-show", CID], monkeypatch, capsys)
+    assert code == 0 and out.strip() == f"SHOW {CID}"
+    assert calls == [("t", CID, "trigger", "2"), ("e", CID, "dryrun", "1", b"reply")]
+
+
+def test_trial_input_needs_attestation(rhome, monkeypatch, capsys):
+    from reusectl_core import lifecycle
+
+    monkeypatch.setattr(lifecycle, "_get", lambda cid: {"id": cid})
+    code, _, err = _main(["trial-input", CID, "trigger", "1"], monkeypatch, capsys)
+    assert code == 1 and "attestation" in err and "Traceback" not in err

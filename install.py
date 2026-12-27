@@ -30,9 +30,20 @@ END = "<!-- END buildme reuse-governance -->"
 MANAGED = "<!-- buildme:managed -->"
 SKILL = "reuse-candidate"
 AGENT = "reuse-reviewer"
+TESTER = "reuse-tester"
 DENY = f"Agent({AGENT})"  # written by v1 only; v1.1 removes it again on upgrade
 GUARD_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task"
-ALLOW_SUBS = ("propose", "review", "hash", "status", "inventory", "decline")
+ALLOW_SUBS = (
+    "propose",
+    "review",
+    "hash",
+    "status",
+    "inventory",
+    "decline",
+    "evidence-show",
+    "trial-input",
+    "evidence",
+)
 MIN_CLAUDE = (2, 1, 345)  # hook input carries the subagent model from this version
 # (event, subcommand, matcher or None); `timeout` is seconds per the hooks docs, set
 # explicitly so a slow guard is cancelled quickly instead of waiting on the 600 s default.
@@ -87,6 +98,10 @@ class Ctx:
     @property
     def agent_file(self) -> Path:
         return self.claude / "agents" / f"{AGENT}.md"
+
+    @property
+    def tester_file(self) -> Path:
+        return self.claude / "agents" / f"{TESTER}.md"
 
 
 def make_ctx(home: str | None, src: str | None) -> Ctx:
@@ -403,8 +418,13 @@ def _plan_claude_md(ctx: Ctx, cmd: str, manifest: dict) -> tuple[str, str, bool]
 def _plan_assets(ctx: Ctx, cmd: str) -> dict[Path, bytes]:
     skill_src = ctx.src / "assets" / "skills" / SKILL / "SKILL.md"
     agent_src = ctx.src / "assets" / "agents" / f"{AGENT}.md"
+    tester_src = ctx.src / "assets" / "agents" / f"{TESTER}.md"
     out: dict[Path, bytes] = {}
-    for dest, src in ((ctx.skill_file, skill_src), (ctx.agent_file, agent_src)):
+    for dest, src in (
+        (ctx.skill_file, skill_src),
+        (ctx.agent_file, agent_src),
+        (ctx.tester_file, tester_src),
+    ):
         target = dest.parent if dest == ctx.skill_file else dest
         if target.exists() or target.is_symlink():
             cur = _read(dest) if dest.is_file() else None
@@ -538,6 +558,7 @@ def install(ctx: Ctx, dry: bool) -> list[str]:
         manifest["deny_added"] = False
     manifest["allow_rules"] = allow_ours
     manifest["reviewer_agent_sha256"] = _sha(assets[ctx.agent_file])
+    manifest["tester_agent_sha256"] = _sha(assets[ctx.tester_file])
     _write(ctx.meta / "manifest.json", _dump(manifest))
     if _read(ctx.launcher) != launcher_src:
         _write(ctx.launcher, launcher_src)
@@ -637,7 +658,7 @@ def uninstall(ctx: Ctx, dry: bool) -> list[str]:
             cmd_actions.append(f"restore {ctx.claude_md}")
     # assets (only if managed)
     to_remove: list[Path] = []
-    for dest in (ctx.skill_file, ctx.agent_file):
+    for dest in (ctx.skill_file, ctx.agent_file, ctx.tester_file):
         cur = _read(dest) if dest.is_file() else None
         if cur is not None and MANAGED in cur.decode("utf-8", "replace"):
             to_remove.append(dest)
