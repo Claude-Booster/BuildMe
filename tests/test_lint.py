@@ -938,3 +938,30 @@ def test_plain_read_commands_still_pass(pattern):
 )
 def test_launcher_extensions_and_versioned_names_are_blocked(pattern):
     assert _lint_bash(pattern)["errors"], pattern
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "php8.2 x",
+        "nodejs18 x",
+        "node-20 x",
+        "python3.12-dbg x",
+        "pypy x",
+        "pypy3 x",
+        "rubyw x",
+        "wperl x",
+        "pythonw3 x",
+        "PHP8.3.EXE x",
+        "sudo php8.2 x",
+    ],
+)
+def test_more_versioned_and_variant_interpreters_are_blocked(pattern):
+    assert _lint_bash(pattern)["errors"], pattern
+
+
+@pytest.mark.parametrize(
+    "pattern", ["nodemon", "rubocop", "pythonic", "noder", "node-sass", "phpunit", "pypyx"]
+)
+def test_similar_but_unrelated_names_still_pass(pattern):
+    assert _lint_bash(pattern)["errors"] == [], pattern

@@ -53,7 +53,9 @@ INTERPRETERS = frozenset(
     "lua awk gawk tclsh expect java jshell dotnet rscript julia ipython jupyter osascript "
     "gdb nodejs tsx ts-node".split()
 )
-_PYTHON_RE = re.compile(r"^(python|node|perl|ruby)\d*(\.\d+)*$")
+_PYTHON_RE = re.compile(
+    r"^(python|pythonw|pypy|node|nodejs|perl|wperl|ruby|rubyw|php)(-?\d+(\.\d+)*)?(-dbg)?$"
+)
 _DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _CHAIN_RE = re.compile(r"\$\(|`|;|\||&")
 # Command wrappers skipped (with their flags/numeric args) before the real command is judged.
