@@ -915,3 +915,26 @@ def test_every_wrapper_forwards_to_the_interpreter_after_it(name):
 @pytest.mark.parametrize("pattern", ["git status", "git log -5", "ls -la", "pytest -q"])
 def test_plain_read_commands_still_pass(pattern):
     assert _lint_bash(pattern)["errors"] == [], pattern
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "npx.cmd x",
+        "pnpx.cmd x",
+        "bunx.cmd y",
+        "node.bat x",
+        "NPX.CMD x",
+        "node.com x",
+        "sudo npx.cmd x",
+        "nodejs x",
+        "tsx x",
+        "ts-node x",
+        "perl5.36 x",
+        "ruby3.2 x",
+        "node20 x",
+        "C:/tools/npx.cmd x",
+    ],
+)
+def test_launcher_extensions_and_versioned_names_are_blocked(pattern):
+    assert _lint_bash(pattern)["errors"], pattern

@@ -51,9 +51,9 @@ INTERPRETERS = frozenset(
     "rundll32 regsvr32 msiexec msbuild installutil forfiles wmic schtasks conhost explorer "
     "powershell_ise wt "
     "lua awk gawk tclsh expect java jshell dotnet rscript julia ipython jupyter osascript "
-    "gdb".split()
+    "gdb nodejs tsx ts-node".split()
 )
-_PYTHON_RE = re.compile(r"^python\d*(\.\d+)*$")
+_PYTHON_RE = re.compile(r"^(python|node|perl|ruby)\d*(\.\d+)*$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _CHAIN_RE = re.compile(r"\$\(|`|;|\||&")
 # Command wrappers skipped (with their flags/numeric args) before the real command is judged.
@@ -334,13 +334,24 @@ def _command_tokens(pattern: str) -> list[str]:
     return out or [""]
 
 
+_EXEC_EXTS = (".exe", ".cmd", ".bat", ".com")
+
+
+def _strip_ext(name: str) -> str:
+    """Drop a Windows launcher extension (npx.cmd, node.bat, python.exe)."""
+    for ext in _EXEC_EXTS:
+        if name.endswith(ext):
+            return name[: -len(ext)]
+    return name
+
+
 def _bases(token: str) -> set[str]:
     """Candidate command names of a token: backslash as a path separator, and backslash as an
     escape (`pyth\\on` is `python` to a shell). Quotes are already removed."""
     low = token.lower()
     as_path = low.replace("\\", "/").rsplit("/", 1)[-1]
     as_escape = low.rsplit("/", 1)[-1].replace("\\", "")
-    return {b.removesuffix(".exe") for b in (as_path, as_escape)}
+    return {_strip_ext(b) for b in (as_path, as_escape)}
 
 
 def _is_interpreter(base: str) -> bool:
