@@ -51,13 +51,40 @@ INTERPRETERS = frozenset(
     "rundll32 regsvr32 msiexec msbuild installutil forfiles wmic schtasks conhost explorer "
     "powershell_ise wt "
     "lua awk gawk tclsh expect java jshell dotnet rscript julia ipython jupyter osascript "
-    "gdb nodejs tsx ts-node".split()
+    "gdb nodejs tsx ts-node "
+    "csh tcsh ash mksh yash rbash hush nu xonsh elvish osh ysh toybox call "
+    "scriptrunner pcalua hh cmstp regasm regsvcs msxsl odbcconf syncappvpublishingserver "
+    "csc jsc cdb windbg ntsd psexec winrs certutil bitsadmin new-object import-module ipmo "
+    "zx esno esrun babel-node vite-node jiti swc-node coffee electron qjs jrunscript gjs "
+    "irb psysh jython graalpy groovy scala kotlin clojure bb elixir erl escript ghci runghc "
+    "swift csi fsi dotnet-script r octave racket guile sbcl mawk nawk "
+    "vi vim nvim ex emacs less more man ftp ed sqlite3 psql mysql lldb "
+    "open xdg-open launchctl systemd-run at crontab".split()
 )
+_EXPANSION_RE = re.compile(r"[*?\[\]{}()$]")
+_SUBST_RE = re.compile(r"[${}()]")
+_SCRIPT_EXT_RE = re.compile(
+    r"\.(sh|bash|zsh|ps1|psm1|py|pyw|pl|rb|php|js|mjs|cjs|ts|vbs|vbe|wsf|hta|bat|cmd|jar|lua|scr)$"
+)
+
+
+def _is_path_or_script(token: str) -> bool:
+    """A relative or home path (./x, ../x, ~/x, bin/x) or a script file runs local code.
+    A rooted absolute path (/usr/bin/git, C:\\Tools\\git.exe) is allowed: it cannot be told
+    apart from a normal tool by name, and the interpreter check still applies to it."""
+    if _SCRIPT_EXT_RE.search(token.lower()):
+        return True
+    if "/" in token or "\\" in token:
+        return not (token[0] in "/\\" or _DRIVE_RE.match(token))
+    return False
+
+
 _PYTHON_RE = re.compile(
-    r"^(python|pythonw|pypy|node|nodejs|perl|wperl|ruby|rubyw|php)(-?\d+(\.\d+)*)?(-dbg)?$"
+    r"^(python|pythonw|pyw|pypy|ipython|node|nodejs|ts-node|perl|wperl|ruby|rubyw|php|lua|luajit"
+    r"|tclsh|bash|zsh|pwsh|sh)(-?\d+(\.\d+)*[a-z]?)?(-(dbg|preview|cgi|esm|script))?$"
 )
 _DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
-_CHAIN_RE = re.compile(r"\$\(|`|;|\||&")
+_CHAIN_RE = re.compile(r"\$\(|`|;|\||&|<|>|\n|\r")
 # Command wrappers skipped (with their flags/numeric args) before the real command is judged.
 WRAPPERS = frozenset(
     "sudo timeout nice nohup xargs command exec start start-process saps time "
@@ -96,6 +123,15 @@ def _has_control(s: str) -> bool:
     return any(ord(c) < 32 or ord(c) == 127 for c in s)
 
 
+# YAML 1.2 double-quoted escapes, decoded fully so the checks see what a YAML parser sees.
+_SIMPLE_ESCAPES = {
+    "0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v",
+    "f": "\f", "r": "\r", "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\",
+    "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029",
+}  # fmt: skip
+_HEX_ESCAPES = {"x": 2, "u": 4, "U": 8}
+
+
 def _unquote(v: str) -> tuple[str | None, str | None]:
     """Parse a fully quoted scalar. Returns (value, error)."""
     q = v[0]
@@ -108,7 +144,19 @@ def _unquote(v: str) -> tuple[str | None, str | None]:
             if i + 1 >= n:
                 return None, "unterminated escape in double-quoted value"
             e = v[i + 1]
-            out.append({"n": "\n", "t": "\t", '"': '"', "\\": "\\"}.get(e, "\\" + e))
+            if e in _HEX_ESCAPES:
+                digits = v[i + 2 : i + 2 + _HEX_ESCAPES[e]]
+                try:
+                    if len(digits) != _HEX_ESCAPES[e] or not digits.isalnum():
+                        raise ValueError
+                    out.append(chr(int(digits, 16)))
+                except (ValueError, OverflowError):
+                    return None, f"invalid \\{e} escape in double-quoted value"
+                i += 2 + _HEX_ESCAPES[e]
+                continue
+            if e not in _SIMPLE_ESCAPES:
+                return None, f"unsupported escape \\{e} in double-quoted value"
+            out.append(_SIMPLE_ESCAPES[e])
             i += 2
             continue
         if c == q:
@@ -252,6 +300,8 @@ def parse_frontmatter(text: str) -> tuple[dict | None, list[str]]:
         return None, [f"frontmatter exceeds {MAX_FRONTMATTER_BYTES // 1024} KiB"]
     if "\t" in block:
         errors.append("frontmatter contains a tab character")
+    if any(0x80 <= ord(c) <= 0x9F or c in "\u2028\u2029" for c in block):
+        errors.append("frontmatter contains a Unicode line break or C1 control character")
     fields: dict[str, Any] = {}
     for off, line in enumerate(body, start=2):
         if not line.strip():
@@ -393,10 +443,19 @@ def _check_tools(
             elif _CHAIN_RE.search(p):
                 errors.append(
                     f"{key}: {item}: command chaining or substitution "
-                    "($(, backtick, ;, |, &) is not allowed"
+                    "($(, backtick, ;, |, &, <, >, newline) is not allowed"
                 )
             elif first[:1] in "*?[" or not first:
                 errors.append(f"{key}: {item}: first token may not be a wildcard")
+            elif _EXPANSION_RE.search(first) or any(_SUBST_RE.search(c) for c in cands):
+                errors.append(
+                    f"{key}: {item}: the command name may not contain wildcard or shell "
+                    "expansion characters"
+                )
+            elif any(_is_path_or_script(c) for c in cands):
+                errors.append(
+                    f"{key}: {item}: a command given as a path or script file is not allowed"
+                )
             elif bad:
                 errors.append(f"{key}: {item}: interpreter/shell {bad!r} is not allowed")
             elif kind == "agent" and not (_names(rationale, item) or _names(rationale, p)):
