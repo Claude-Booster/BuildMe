@@ -43,7 +43,15 @@ RESERVED = ("anthropic", "claude")
 INTERPRETERS = frozenset(
     "node pwsh powershell bash sh zsh cmd env npx uvx curl wget eval ruby perl php deno bun "
     "ssh scp nc pythonw py iex invoke-expression invoke-command start-process & . source "
-    "dash ksh fish busybox wsl cscript wscript mshta icm saps".split()
+    "dash ksh fish busybox wsl cscript wscript mshta icm saps "
+    "bunx pnpx "
+    "start-job sajb start-threadjob foreach-object % foreach add-type invoke-item ii "
+    "invoke-wmimethod iwmi register-scheduledtask set-alias sal new-alias nal "
+    "invoke-webrequest invoke-restmethod iwr irm "
+    "rundll32 regsvr32 msiexec msbuild installutil forfiles wmic schtasks conhost explorer "
+    "powershell_ise wt "
+    "lua awk gawk tclsh expect java jshell dotnet rscript julia ipython jupyter osascript "
+    "gdb".split()
 )
 _PYTHON_RE = re.compile(r"^python\d*(\.\d+)*$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -51,7 +59,8 @@ _CHAIN_RE = re.compile(r"\$\(|`|;|\||&")
 # Command wrappers skipped (with their flags/numeric args) before the real command is judged.
 WRAPPERS = frozenset(
     "sudo timeout nice nohup xargs command exec start start-process saps time "
-    "watch stdbuf ionice chroot strace".split()
+    "watch stdbuf ionice chroot strace doas su runas pkexec setsid nsenter unshare flock "
+    "taskset numactl chrt ltrace firejail sg parallel script tmux screen".split()
 )
 WRITE_TOOLS = frozenset("Write Edit MultiEdit NotebookEdit".split())
 # Monitor runs arbitrary shell commands, so it is gated exactly like Bash/PowerShell.

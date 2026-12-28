@@ -889,3 +889,29 @@ def test_aliases_and_more_wrappers_are_blocked(pattern):
     manifest = {"name": "demo", "type": "skill", "scope": "workspace", "rationale": "x"}
     r = lint.check("skill", manifest, {"SKILL.md": doc}, [])
     assert r["errors"], pattern
+
+
+_DOC = (
+    "---\nname: demo\ndescription: Use when testing demo things now.\n"
+    'allowed-tools: ["Bash({pattern})"]\n---\nbody\n'
+)
+
+
+def _lint_bash(pattern):
+    manifest = {"name": "demo", "type": "skill", "scope": "workspace", "rationale": "x"}
+    return lint.check("skill", manifest, {"SKILL.md": _DOC.format(pattern=pattern)}, [])
+
+
+@pytest.mark.parametrize("name", sorted(lint.INTERPRETERS))
+def test_every_interpreter_is_blocked_on_its_own(name):
+    assert _lint_bash(f"{name} x")["errors"], name
+
+
+@pytest.mark.parametrize("name", sorted(lint.WRAPPERS))
+def test_every_wrapper_forwards_to_the_interpreter_after_it(name):
+    assert _lint_bash(f"{name} python x")["errors"], name
+
+
+@pytest.mark.parametrize("pattern", ["git status", "git log -5", "ls -la", "pytest -q"])
+def test_plain_read_commands_still_pass(pattern):
+    assert _lint_bash(pattern)["errors"] == [], pattern
