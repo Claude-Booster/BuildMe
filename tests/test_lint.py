@@ -899,7 +899,11 @@ _DOC = (
 
 def _lint_bash(pattern):
     manifest = {"name": "demo", "type": "skill", "scope": "workspace", "rationale": "x"}
-    return lint.check("skill", manifest, {"SKILL.md": _DOC.format(pattern=pattern)}, [])
+    # the pattern is a real command: escape it for the double-quoted YAML scalar it sits in
+    doc = _DOC.format(
+        pattern=pattern.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+    )
+    return lint.check("skill", manifest, {"SKILL.md": doc}, [])
 
 
 @pytest.mark.parametrize("name", sorted(lint.INTERPRETERS))
@@ -938,3 +942,120 @@ def test_plain_read_commands_still_pass(pattern):
 )
 def test_launcher_extensions_and_versioned_names_are_blocked(pattern):
     assert _lint_bash(pattern)["errors"], pattern
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "php8.2 x",
+        "nodejs18 x",
+        "node-20 x",
+        "python3.12-dbg x",
+        "pypy x",
+        "pypy3 x",
+        "rubyw x",
+        "wperl x",
+        "pythonw3 x",
+        "PHP8.3.EXE x",
+        "sudo php8.2 x",
+    ],
+)
+def test_more_versioned_and_variant_interpreters_are_blocked(pattern):
+    assert _lint_bash(pattern)["errors"], pattern
+
+
+@pytest.mark.parametrize(
+    "pattern", ["nodemon", "rubocop", "pythonic", "noder", "node-sass", "phpunit", "pypyx"]
+)
+def test_similar_but_unrelated_names_still_pass(pattern):
+    assert _lint_bash(pattern)["errors"] == [], pattern
+
+
+def _lint_doc(doc):
+    manifest = {"name": "demo", "type": "skill", "scope": "workspace", "rationale": "x"}
+    return lint.check("skill", manifest, {"SKILL.md": doc}, [])
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "./x", "./x.sh", "x.ps1", ".\\x.ps1", "x.py", "x.vbs", "x.js", "x.bat", "x.wsf", "x.hta",
+        "~/x", "../x", "bin/x", "sudo ./x", "timeout 5 ./x",
+    ],
+)  # fmt: skip
+def test_relative_paths_and_script_files_are_blocked(pattern):
+    assert _lint_bash(pattern)["errors"], pattern
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["py*", "sudo n*", "$SHELL -c *", "${SHELL} -c *", "$'python' -c *", "{python,} -c *",
+     "/usr/bin/pytho? -c *", "(python -c x)", "pyth[o]n x"],
+)  # fmt: skip
+def test_wildcards_and_shell_expansion_in_the_command_name_are_blocked(pattern):
+    assert _lint_bash(pattern)["errors"], pattern
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["git log > ~/.bashrc", "git log < x", "git status\nsh x", "git status\rsh x"],
+)
+def test_redirection_and_newlines_count_as_chaining(pattern):
+    assert _lint_bash(pattern)["errors"], pattern
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["python3.12t x", "python3t x", "pyw x", "ipython3 x", "bash5 x", "zsh-5.9 x", "lua5.4 x",
+     "luajit x", "tclsh8.6 x", "pwsh-preview x", "php-cgi x", "ts-node-esm x",
+     "ts-node-script x", "csh x", "tcsh x", "nu x", "xonsh x", "call x", "certutil x",
+     "psexec x", "zx x", "irb x", "groovy x", "vim x", "less x", "sqlite3 x", "open x",
+     "systemd-run x"],
+)  # fmt: skip
+def test_more_shells_runners_and_variants_are_blocked(pattern):
+    assert _lint_bash(pattern)["errors"], pattern
+
+
+def _escaped_doc(tools):
+    return (
+        "---\nname: demo\ndescription: Use when testing demo things now.\n"
+        f"allowed-tools: {tools}\n---\nbody\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        '"Bash(\\x70ython -c x)"',
+        '["Bash(\\u0070ython:*)"]',
+        '["Bash(\\U00000070ython x)"]',
+        '["Bash(\\160ython x)"]',
+    ],
+)
+def test_yaml_escapes_are_decoded_or_refused(tools):
+    # a hex escape must be seen as the real letter; an unknown escape is refused outright
+    assert lint.check(
+        "skill", {"name": "demo", "type": "skill", "scope": "workspace", "rationale": "x"},
+        {"SKILL.md": _escaped_doc(tools)}, [],
+    )["errors"], tools  # fmt: skip
+
+
+def test_escaped_angle_bracket_in_description_is_decoded_and_refused():
+    doc = '---\nname: demo\ndescription: "Use when testing \\x3cb\\x3e things now."\n---\nbody\n'
+    assert _lint_doc(doc)["errors"]
+
+
+@pytest.mark.parametrize("ch", ["\u2028", "\u2029", "\x85", "\x9b"])
+def test_unicode_line_breaks_and_c1_controls_are_refused_in_frontmatter(ch):
+    head = "---\nname: demo\ndescription: Use when testing demo things now.\n"
+    doc = f"{head}license: abc{ch}hooks:\n---\nbody\n"
+    assert any("line break" in e for e in _lint_doc(doc)["errors"])
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["git log --oneline", "git status *", "ls -la", "pytest -q", "rg foo", "cat README.md",
+     "C:\\Tools\\git.exe status *", "/usr/bin/git log *", "timeout 5 git log"],
+)  # fmt: skip
+def test_normal_commands_and_rooted_tool_paths_still_pass(pattern):
+    assert _lint_bash(pattern)["errors"] == [], pattern
