@@ -120,7 +120,7 @@ class _YesNo(str):
 
 
 def _has_control(s: str) -> bool:
-    return any(ord(c) < 32 or ord(c) == 127 for c in s)
+    return any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in s)
 
 
 # YAML 1.2 double-quoted escapes, decoded fully so the checks see what a YAML parser sees.
@@ -147,7 +147,9 @@ def _unquote(v: str) -> tuple[str | None, str | None]:
             if e in _HEX_ESCAPES:
                 digits = v[i + 2 : i + 2 + _HEX_ESCAPES[e]]
                 try:
-                    if len(digits) != _HEX_ESCAPES[e] or not digits.isalnum():
+                    if len(digits) != _HEX_ESCAPES[e] or any(
+                        c not in "0123456789abcdefABCDEF" for c in digits
+                    ):
                         raise ValueError
                     out.append(chr(int(digits, 16)))
                 except (ValueError, OverflowError):
@@ -354,6 +356,10 @@ def _names(rationale: str, token: str) -> bool:
     return re.search(pat, rationale) is not None
 
 
+# ASCII quotes plus the curly quotes PowerShell also treats as quote characters
+_QUOTE_CHARS = {ord(c): None for c in "\"'\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f"}
+
+
 def _command_tokens(pattern: str) -> list[str]:
     """Command token(s) of a shell pattern after quotes, assignments and wrappers.
 
@@ -365,7 +371,7 @@ def _command_tokens(pattern: str) -> list[str]:
     wrapped = False
     for raw in pattern.split():
         # quote characters anywhere in a token are splicing ("p""ython"), so drop them all
-        t = raw.replace('"', "").replace("'", "")
+        t = raw.translate(_QUOTE_CHARS)
         if _DRIVE_RE.match(t):
             t = re.sub(r":\*?$", "", t)  # keep the drive letter; only a trailing prefix rule
         else:

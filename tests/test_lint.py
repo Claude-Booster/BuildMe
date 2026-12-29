@@ -1059,3 +1059,27 @@ def test_unicode_line_breaks_and_c1_controls_are_refused_in_frontmatter(ch):
 )  # fmt: skip
 def test_normal_commands_and_rooted_tool_paths_still_pass(pattern):
     assert _lint_bash(pattern)["errors"] == [], pattern
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "pyth\u2018\u2019on x",
+        "pyth\u201c\u201don x",
+        "pyth\u201a\u201bon x",
+        "sudo pyth\u201e\u201fon x",
+    ],
+)
+def test_curly_quote_splicing_is_blocked(pattern):
+    assert _lint_bash(pattern)["errors"], pattern
+
+
+def test_non_ascii_digits_in_hex_escape_are_refused():
+    doc = _escaped_doc('"Bash(git \\x\u0667\u0660 status)"')
+    assert any("escape" in e for e in _lint_doc(doc)["errors"])
+
+
+@pytest.mark.parametrize("esc", ["\\N", "\\L", "\\P", "\\x9b"])
+def test_escapes_that_decode_to_line_breaks_or_c1_controls_are_refused_in_description(esc):
+    doc = f'---\nname: demo\ndescription: "Use when testing {esc} demo things now."\n---\nbody\n'
+    assert any("control" in e for e in _lint_doc(doc)["errors"])
