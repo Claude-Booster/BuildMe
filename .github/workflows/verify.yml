@@ -357,14 +357,14 @@ jobs:
       # secret is still LIVE, separating real emergencies from noise. Scans the
       # tree so it does not depend on a base/head diff range.
       - name: TruffleHog verified-secret scan
-        # Pinned to the commit of release v3.100.1. The action runs the Docker image
+        # Pinned to the commit of release v3.100.2. The action runs the Docker image
         # "<image>:<version>", which defaults to :latest, so the image is pinned to the
-        # same release by digest (ghcr.io/trufflesecurity/trufflehog:3.100.1, multi-arch
+        # same release by digest (ghcr.io/trufflesecurity/trufflehog:3.100.2, multi-arch
         # index). To bump: take the release commit with
         # `gh api repos/trufflesecurity/trufflehog/git/ref/tags/<tag> --jq .object.sha`
         # and the digest with `docker buildx imagetools inspect ghcr.io/trufflesecurity/trufflehog:<tag>`.
-        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71  # v3.100.1
+        uses: trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821  # v3.100.2
         with:
           path: ./
-          version: 3.100.1@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452
+          version: 3.100.2@sha256:95a65156437eb1a8c5504806f2cea2052a2d0ca08d105a44eae22017fe979332
           extra_args: --only-verified
